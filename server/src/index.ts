@@ -1,3 +1,4 @@
+import { installStdoutEpipeGuard } from "./stdout-epipe-guard.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
@@ -2229,6 +2230,7 @@ function isMainModule(metaUrl: string): boolean {
 }
 
 if (isMainModule(import.meta.url)) {
+  installStdoutEpipeGuard();
   void startServer().catch(async (err) => {
     logger.error({ err }, "Paperclip server failed to start");
     // Supervised-transient refusals in managed-cloud deployments are an
