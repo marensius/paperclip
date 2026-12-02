@@ -1780,6 +1780,97 @@ describeEmbeddedPostgres("secretService", () => {
     expect(JSON.stringify(events)).not.toContain("routine-super-secret");
   });
 
+  it("allows class-3 static lease bindings for the approved Vekra QA routine env keys", async () => {
+    const companyId = await seedCompany();
+    const svc = secretService(db);
+    const driverSecret = await svc.create(companyId, {
+      name: `vekra-driver-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: '{"username":"qa-driver","password":"driver-secret","totp":null}',
+    });
+    const employerSecret = await svc.create(companyId, {
+      name: `vekra-employer-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: '{"username":"qa-employer","password":"employer-secret","totp":null}',
+    });
+    const env = {
+      QA_VEKRA_TEST_USER: {
+        type: "secret_ref" as const,
+        secretId: driverSecret.id,
+        version: "latest" as const,
+        projectionClass: "class_3_static_lease" as const,
+        projectionAllowlistKey: "qa.vekra.test_user",
+      },
+      QA_VEKRA_EMPLOYER_TEST_USER: {
+        type: "secret_ref" as const,
+        secretId: employerSecret.id,
+        version: "latest" as const,
+        projectionClass: "class_3_static_lease" as const,
+        projectionAllowlistKey: "qa.vekra.employer_test_user",
+      },
+    };
+
+    await svc.syncEnvBindingsForTarget(
+      companyId,
+      { targetType: "routine", targetId: "routine-1" },
+      env,
+    );
+
+    const resolved = await svc.resolveEnvBindings(companyId, env, {
+      consumerType: "routine",
+      consumerId: "routine-1",
+      actorType: "agent",
+      actorId: "agent-1",
+    });
+
+    expect(resolved.env.QA_VEKRA_TEST_USER).toContain('"username":"qa-driver"');
+    expect(resolved.env.QA_VEKRA_EMPLOYER_TEST_USER).toContain('"username":"qa-employer"');
+    expect(resolved.manifest).toEqual([
+      expect.objectContaining({
+        configPath: "env.QA_VEKRA_TEST_USER",
+        envKey: "QA_VEKRA_TEST_USER",
+        secretId: driverSecret.id,
+        outcome: "success",
+      }),
+      expect.objectContaining({
+        configPath: "env.QA_VEKRA_EMPLOYER_TEST_USER",
+        envKey: "QA_VEKRA_EMPLOYER_TEST_USER",
+        secretId: employerSecret.id,
+        outcome: "success",
+      }),
+    ]);
+  });
+
+  it("rejects class-3 static lease bindings for Vekra QA keys outside the approved routine path", async () => {
+    const companyId = await seedCompany();
+    const svc = secretService(db);
+    const secret = await svc.create(companyId, {
+      name: `vekra-wrong-target-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: '{"username":"qa","password":"secret","totp":null}',
+    });
+    const env = {
+      QA_VEKRA_TEST_USER: {
+        type: "secret_ref" as const,
+        secretId: secret.id,
+        version: "latest" as const,
+        projectionClass: "class_3_static_lease" as const,
+        projectionAllowlistKey: "qa.vekra.test_user",
+      },
+    };
+
+    await expect(
+      svc.syncEnvBindingsForTarget(
+        companyId,
+        { targetType: "agent", targetId: "agent-1" },
+        env,
+      ),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: "class_3_static_lease_not_allowed" },
+    });
+  });
+
   it("resolves user secret refs through responsible-user values and records owner metadata", async () => {
     const companyId = await seedCompany();
     await seedCompanyMember(companyId, "user-1", "owner");

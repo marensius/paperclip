@@ -816,6 +816,20 @@ export const CLASS3_STATIC_LEASE_ALLOWLIST = [
     configPath: "credentials.bot_token",
     envKey: "DISCORD_BOT_TOKEN",
   },
+  {
+    key: "qa.vekra.test_user",
+    label: "Vekra QA driver test user",
+    targetType: "routine",
+    configPath: "env.QA_VEKRA_TEST_USER",
+    envKey: "QA_VEKRA_TEST_USER",
+  },
+  {
+    key: "qa.vekra.employer_test_user",
+    label: "Vekra QA employer test user",
+    targetType: "routine",
+    configPath: "env.QA_VEKRA_EMPLOYER_TEST_USER",
+    envKey: "QA_VEKRA_EMPLOYER_TEST_USER",
+  },
 ] as const;
 export type Class3StaticLeaseAllowlistKey = (typeof CLASS3_STATIC_LEASE_ALLOWLIST)[number]["key"];
 
