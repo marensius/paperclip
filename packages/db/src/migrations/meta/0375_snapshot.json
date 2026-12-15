@@ -3114,6 +3114,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "drain_sample_1_at": {
+          "name": "drain_sample_1_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "drain_sample_2_at": {
+          "name": "drain_sample_2_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "schema_version": {
           "name": "schema_version",
           "type": "text",

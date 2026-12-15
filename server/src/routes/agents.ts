@@ -123,7 +123,10 @@ import {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
-import { createGuardedSessionResetService } from "../services/heartbeat/guarded-session-reset.js";
+import {
+  createGuardedSessionResetService,
+  GUARDED_SESSION_RESET_AGENT_ID,
+} from "../services/heartbeat/guarded-session-reset.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -4288,6 +4291,12 @@ export function agentRoutes(
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+    if (id === GUARDED_SESSION_RESET_AGENT_ID || agent.sessionWriteGuard === "enforced") {
+      throw conflict(
+        "This agent's session reset is governed by the guarded batch reset endpoint.",
+        { code: "precondition_guarded_reset_required" },
+      );
+    }
 
     const taskKey =
       typeof req.body.taskKey === "string" && req.body.taskKey.trim().length > 0

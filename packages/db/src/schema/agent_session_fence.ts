@@ -24,6 +24,8 @@ export const agentSessionFenceCutovers = pgTable(
     state: text("state").$type<"draining" | "enforced">().notNull().default("draining"),
     cutoverMarker: timestamp("cutover_marker", { withTimezone: true }),
     enforcedAt: timestamp("enforced_at", { withTimezone: true }),
+    drainSample1At: timestamp("drain_sample_1_at", { withTimezone: true }),
+    drainSample2At: timestamp("drain_sample_2_at", { withTimezone: true }),
     schemaVersion: text("schema_version"),
     policyVersion: text("policy_version"),
     writerInventoryDigest: text("writer_inventory_digest"),

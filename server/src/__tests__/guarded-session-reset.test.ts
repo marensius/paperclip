@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import {
@@ -108,6 +109,82 @@ describePostgres("guarded S1 batch session reset", () => {
     fixture = await seedFixture();
   });
 
+  async function pins() {
+    const rows = await adminDb.execute<{ key: string; value: string }>(sql`
+      select key, value from paperclip_fence.schema_pins
+      where key in ('policy_version', 'writer_inventory_digest', 'queue_policy_digest')
+    `);
+    const map = new Map(rows.map((row) => [row.key, row.value]));
+    return {
+      policyVersion: map.get("policy_version")!,
+      writerInventoryDigest: map.get("writer_inventory_digest")!,
+      queuePolicyDigest: map.get("queue_policy_digest")!,
+    };
+  }
+
+  async function withFence<T>(companyId: string, fn: (tx: any) => Promise<T>): Promise<T> {
+    return fencedDb.transaction(async (tx) => {
+      const nonceRows = await tx.execute<{ nonce: string }>(sql`
+        select paperclip_fence.issue_capability(${companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid) as nonce
+      `);
+      const nonce = nonceRows[0]!.nonce;
+      await tx.execute(sql`
+        select set_config('paperclip.agent_session_fence', ${`${companyId}:${GUARDED_SESSION_RESET_AGENT_ID}:${nonce}`}, true)
+      `);
+      return fn(tx);
+    });
+  }
+
+  async function runCutover(companyId: string) {
+    const p = await pins();
+    const first = new Date(Date.now() + 1_000);
+    const second = new Date(Date.now() + 7_000);
+    await withFence(companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.begin_cutover(
+          ${companyId}::uuid,
+          ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion},
+          ${p.writerInventoryDigest},
+          ${p.queuePolicyDigest},
+          'test'
+        )
+      `);
+      await tx.execute(sql`
+        select paperclip_fence.sample_cutover_drain(
+          ${companyId}::uuid,
+          ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${sql`array[${sql.join(TARGETS.map((target) => sql`${target}::uuid`), sql`,`)}]`}::uuid[],
+          ${first.toISOString()}::timestamptz
+        )
+      `);
+      await tx.execute(sql`
+        select paperclip_fence.sample_cutover_drain(
+          ${companyId}::uuid,
+          ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${sql`array[${sql.join(TARGETS.map((target) => sql`${target}::uuid`), sql`,`)}]`}::uuid[],
+          ${second.toISOString()}::timestamptz
+        )
+      `);
+      await tx.execute(sql`
+        select paperclip_fence.enforce_cutover(
+          ${companyId}::uuid,
+          ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion},
+          ${p.writerInventoryDigest},
+          ${p.queuePolicyDigest},
+          'test'
+        )
+      `);
+    });
+    await adminDb.update(agentSessionFenceCutovers)
+      .set({ lastNegativeCheckAt: new Date(), lastNegativeCheckResult: "pass" })
+      .where(and(
+        eq(agentSessionFenceCutovers.companyId, companyId),
+        eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID),
+      ));
+  }
+
   async function resetFixture() {
     await adminDb.execute(sql`update agents set session_write_guard = 'observe' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
     await adminDb.delete(activityLog);
@@ -172,19 +249,12 @@ describePostgres("guarded S1 batch session reset", () => {
       stateJson: { preserve: "me" },
       lastError: "raw error must not be read",
     });
-    await adminDb.insert(agentSessionFenceCutovers).values({
+    await adminDb.insert(heartbeatRuns).values({
+      id: randomUUID(),
       companyId,
       agentId: GUARDED_SESSION_RESET_AGENT_ID,
-      state: "enforced",
-      cutoverMarker: new Date(),
-      enforcedAt: new Date(),
-      schemaVersion: "test",
-      policyVersion: "v1",
-      writerInventoryDigest: "writers",
-      queuePolicyDigest: "policy",
-      lastNegativeCheckAt: new Date(),
-      lastNegativeCheckResult: "pass",
-      enforcedBy: "test",
+      status: "succeeded",
+      sessionResetEpoch: epoch,
     });
     await adminDb.insert(applicationInstances).values({
       instanceId: `test-${randomUUID()}`,
@@ -192,16 +262,7 @@ describePostgres("guarded S1 batch session reset", () => {
       fenceSupport: true,
       lastSeenAt: new Date(),
     });
-    await fencedDb.execute(sql`
-      select paperclip_fence.enforce_cutover(
-        ${companyId}::uuid,
-        ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
-        'v1',
-        'writers',
-        'policy',
-        'test'
-      )
-    `);
+    await runCutover(companyId);
     return { companyId, sessionIds, displayIds, lifecycleVersion, runtimeSessionId, epoch };
   }
 
@@ -393,9 +454,9 @@ describePostgres("guarded S1 batch session reset", () => {
 
   it("leaves the protected tables writable only through the fenced capability", async () => {
     await expect(appDb.execute(sql`delete from agent_task_sessions where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.execute(sql`update heartbeat_runs set status = 'running' where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.execute(sql`truncate table agent_task_sessions`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(fencedDb.execute(sql`truncate table agent_task_sessions`))
@@ -538,8 +599,603 @@ describePostgres("guarded S1 batch session reset", () => {
     await adminDb.update(agentSessionFenceCutovers).set({ enforcedAt: new Date() }).where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
 
     await expect(appDb.execute(sql`delete from heartbeat_runs where id = ${parentId}`))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     const [child] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, childId));
     expect(child.retryOfRunId).toBe(parentId);
+  });
+
+  it("C1-C3 fails closed without drain evidence, waits for an old transaction, and rejects an un-drained enforce", async () => {
+    await adminDb.execute(sql`update agents set session_write_guard = 'observe' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
+    await adminDb.delete(agentSessionFenceCutovers);
+    const p = await pins();
+    const targetArray = sql`array[${sql.join(TARGETS.map((target) => sql`${target}::uuid`), sql`,`)}]::uuid[]`;
+
+    await expect(withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.enforce_cutover(
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion}, ${p.writerInventoryDigest}, ${p.queuePolicyDigest}, 'test'
+        )
+      `);
+    })).rejects.toMatchObject({ cause: { code: "PC002" } });
+    const [stillObserve] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(stillObserve.sessionWriteGuard).toBe("observe");
+
+    let releaseOld!: () => void;
+    let signalOld!: () => void;
+    const oldHeld = new Promise<void>((resolve) => { releaseOld = resolve; });
+    const oldReady = new Promise<void>((resolve) => { signalOld = resolve; });
+    const oldTransaction = adminDb.transaction(async (tx) => {
+      await tx.execute(sql`select 1`);
+      signalOld();
+      await oldHeld;
+    });
+    await oldReady;
+
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.begin_cutover(
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion}, ${p.writerInventoryDigest}, ${p.queuePolicyDigest}, 'test'
+        )
+      `);
+    });
+    const [draining] = await adminDb.select().from(agentSessionFenceCutovers)
+      .where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(draining.state).toBe("draining");
+    expect(draining.enforcedAt).toBeNull();
+
+    await expect(withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.sample_cutover_drain(
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${targetArray}, ${new Date(Date.now() + 1000).toISOString()}::timestamptz
+        )
+      `);
+    })).rejects.toMatchObject({ cause: { code: "PC002" } });
+
+    releaseOld();
+    await oldTransaction;
+    const first = new Date(Date.now() + 1000);
+    const second = new Date(Date.now() + 7000);
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.sample_cutover_drain(
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${targetArray}, ${first.toISOString()}::timestamptz
+        )
+      `);
+    });
+    await expect(withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.enforce_cutover(
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion}, ${p.writerInventoryDigest}, ${p.queuePolicyDigest}, 'test'
+        )
+      `);
+    })).rejects.toMatchObject({ cause: { code: "PC002" } });
+
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.sample_cutover_drain(
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${targetArray}, ${second.toISOString()}::timestamptz
+        )
+      `);
+      await tx.execute(sql`
+        select paperclip_fence.enforce_cutover(
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion}, ${p.writerInventoryDigest}, ${p.queuePolicyDigest}, 'test'
+        )
+      `);
+    });
+    const [enforced] = await adminDb.select().from(agentSessionFenceCutovers)
+      .where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(enforced.state).toBe("enforced");
+    const [agentAfter] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(agentAfter.sessionWriteGuard).toBe("enforced");
+  });
+
+  it("rejects S1 with zero mutation on trigger, policy, schema, function, and ACL tamper", async () => {
+    const request = inputForFixture(fixture);
+    const expectZeroMutation = async () => {
+      await resetAndExpectFailure(request, 409, "precondition_cutover_not_enforced");
+      const sessions = await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+      expect(sessions).toHaveLength(10);
+      const [agent] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+      expect(agent.sessionResetEpoch).toBe(fixture.epoch);
+      const audit = await adminDb.select().from(activityLog).where(eq(activityLog.action, "agent.runtime_session_reset_sessions"));
+      expect(audit).toHaveLength(0);
+      const [runtime] = await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+      expect(runtime.sessionId).toBe(fixture.runtimeSessionId);
+    };
+
+    await adminDb.execute(sql`drop trigger reject_protected_truncate on public.heartbeat_runs`);
+    await expectZeroMutation();
+    await adminDb.execute(sql`
+      create trigger reject_protected_truncate before truncate on public.heartbeat_runs
+      for each statement execute function paperclip_fence.reject_protected_truncate()
+    `);
+
+    await adminDb.execute(sql`create function public._fence_tamper_trigger() returns trigger language plpgsql as 'begin return new; end'`);
+    await adminDb.execute(sql`drop trigger assert_agent_session_fence on public.agent_task_sessions`);
+    await adminDb.execute(sql`
+      create trigger assert_agent_session_fence before insert or update or delete on public.agent_task_sessions
+      for each row execute function public._fence_tamper_trigger()
+    `);
+    await expectZeroMutation();
+    await adminDb.execute(sql`drop trigger assert_agent_session_fence on public.agent_task_sessions`);
+    await adminDb.execute(sql`
+      create trigger assert_agent_session_fence before insert or update or delete on public.agent_task_sessions
+      for each row execute function paperclip_fence.assert_agent_session_fence()
+    `);
+    await adminDb.execute(sql`drop function public._fence_tamper_trigger()`);
+
+    await adminDb.execute(sql`insert into paperclip_fence.queue_transition_status_policy(table_name, status, is_terminal) values ('heartbeat_runs','drifted_status',false)`);
+    await expectZeroMutation();
+    await adminDb.execute(sql`delete from paperclip_fence.queue_transition_status_policy where table_name='heartbeat_runs' and status='drifted_status'`);
+
+    await adminDb.execute(sql`alter table public.heartbeat_runs add column drift_unclassified text`);
+    await expectZeroMutation();
+    await adminDb.execute(sql`alter table public.heartbeat_runs drop column drift_unclassified`);
+
+    await adminDb.execute(sql`grant truncate on public.agent_runtime_state to paperclip_app`);
+    await expectZeroMutation();
+    await expect(appDb.execute(sql`truncate table agent_runtime_state`))
+      .rejects.toMatchObject({ cause: { code: "PC003" } });
+    await adminDb.execute(sql`revoke truncate on public.agent_runtime_state from paperclip_app`);
+
+    const [pinBefore] = await adminDb.execute<{ value: string }>(sql`
+      select value from paperclip_fence.schema_pins
+      where key = 'fn:paperclip_fence.queue_transition_is_safe(text,jsonb,jsonb)'
+    `);
+    await adminDb.execute(sql`update paperclip_fence.schema_pins set value = 'tampered' where key = 'fn:paperclip_fence.queue_transition_is_safe(text,jsonb,jsonb)'`);
+    await expectZeroMutation();
+    await adminDb.execute(sql`
+      update paperclip_fence.schema_pins set value = ${pinBefore.value}
+      where key = 'fn:paperclip_fence.queue_transition_is_safe(text,jsonb,jsonb)'
+    `);
+  });
+
+  it("denies old writers for the enforced agent while non-target writers keep working", async () => {
+    const otherAgentId = randomUUID();
+    const otherRuntimeSession = `other-${randomUUID()}`;
+    await adminDb.insert(agents).values({
+      id: otherAgentId,
+      companyId: fixture.companyId,
+      name: "Other agent",
+      adapterType: GUARDED_SESSION_RESET_ADAPTER_TYPE,
+      status: "idle",
+      lifecycleState: "ready",
+      lifecycleVersion: 1,
+    });
+    await appDb.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId: fixture.companyId,
+      agentId: otherAgentId,
+      status: "queued",
+    });
+    const [otherRun] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, otherAgentId));
+    await appDb.execute(sql`update heartbeat_runs set updated_at = now() where id = ${otherRun.id}`);
+    await appDb.insert(agentTaskSessions).values({
+      id: randomUUID(),
+      companyId: fixture.companyId,
+      agentId: otherAgentId,
+      adapterType: GUARDED_SESSION_RESET_ADAPTER_TYPE,
+      taskKey: randomUUID(),
+      sessionDisplayId: "other-session",
+    });
+    await appDb.insert(agentRuntimeState).values({
+      agentId: otherAgentId,
+      companyId: fixture.companyId,
+      adapterType: GUARDED_SESSION_RESET_ADAPTER_TYPE,
+      sessionId: otherRuntimeSession,
+    });
+
+    await expect(appDb.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      status: "queued",
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(appDb.insert(agentWakeupRequests).values({
+      id: randomUUID(),
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      source: "test",
+      status: "queued",
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(appDb.insert(agentTaskSessions).values({
+      id: randomUUID(),
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      adapterType: GUARDED_SESSION_RESET_ADAPTER_TYPE,
+      taskKey: "MAR-826",
+      sessionDisplayId: "alias-only",
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(appDb.execute(sql`update agent_runtime_state set session_id = 'x' where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(appDb.execute(sql`update agent_task_sessions set session_display_id = 'x' where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(appDb.execute(sql`delete from agent_task_sessions where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(appDb.execute(sql`update heartbeat_runs set status = 'running' where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(fencedDb.execute(sql`delete from agent_task_sessions where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
+
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`update agent_task_sessions set session_display_id = session_display_id where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
+      await tx.execute(sql`
+        insert into agent_task_sessions (id, company_id, agent_id, adapter_type, task_key, session_display_id)
+        values (${randomUUID()}::uuid, ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${GUARDED_SESSION_RESET_ADAPTER_TYPE}, 'alias-only-positive', 'ses_alias_positive')
+      `);
+      throw new Error("rollback-positive-probe");
+    }).catch((error) => {
+      expect(String(error)).toContain("rollback-positive-probe");
+    });
+    const [otherRuntime] = await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, otherAgentId));
+    expect(otherRuntime.sessionId).toBe(otherRuntimeSession);
+  });
+
+  it("blocks an old writer during enforcement and rejects it after commit", async () => {
+    await adminDb.execute(sql`update agents set session_write_guard = 'observe' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
+    await adminDb.delete(agentSessionFenceCutovers);
+    const p = await pins();
+    const targetArray = sql`array[${sql.join(TARGETS.map((target) => sql`${target}::uuid`), sql`,`)}]::uuid[]`;
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.begin_cutover(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion}, ${p.writerInventoryDigest}, ${p.queuePolicyDigest}, 'test')
+      `);
+    });
+    const first = new Date(Date.now() + 1000);
+    const second = new Date(Date.now() + 7000);
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.sample_cutover_drain(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${targetArray}, ${first.toISOString()}::timestamptz)
+      `);
+    });
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.sample_cutover_drain(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${targetArray}, ${second.toISOString()}::timestamptz)
+      `);
+    });
+
+    let locked!: () => void;
+    let proceed!: () => void;
+    const lockedPromise = new Promise<void>((resolve) => { locked = resolve; });
+    const proceedPromise = new Promise<void>((resolve) => { proceed = resolve; });
+    const enforceTx = withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`lock table public.agent_task_sessions, public.agent_runtime_state, public.heartbeat_runs, public.agent_wakeup_requests in share row exclusive mode`);
+      locked();
+      await proceedPromise;
+      await tx.execute(sql`
+        select paperclip_fence.enforce_cutover(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${p.policyVersion}, ${p.writerInventoryDigest}, ${p.queuePolicyDigest}, 'test')
+      `);
+    });
+    await lockedPromise;
+    const oldWrite = appDb.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      status: "queued",
+    });
+    let oldWriteSettled = false;
+    void oldWrite.then(() => { oldWriteSettled = true; }, () => { oldWriteSettled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(oldWriteSettled).toBe(false);
+    proceed();
+    await enforceTx;
+    await expect(oldWrite).rejects.toMatchObject({ cause: { code: "PC001" } });
+    const runs = await adminDb.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.agentId, GUARDED_SESSION_RESET_AGENT_ID),
+      eq(heartbeatRuns.status, "queued"),
+    ));
+    expect(runs).toHaveLength(0);
+  });
+
+  it("fails closed for unknown queue statuses in the transition predicate", async () => {
+    const rows = await adminDb.execute<{ ok: boolean }>(sql`
+      select paperclip_fence.queue_transition_is_safe(
+        'heartbeat_runs',
+        '{"status":"mystery_status","company_id":"c","agent_id":"a"}'::jsonb,
+        '{"status":"mystery_status","company_id":"c","agent_id":"a"}'::jsonb
+      ) as ok
+    `);
+    expect(rows[0]?.ok).toBe(false);
+  });
+
+  it("serializes concurrent identical requests, replays once, and keeps exactly one audit and epoch", async () => {
+    const request = inputForFixture(fixture);
+    const calls = [0, 1].map(() => service.resetSessions({
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      companyId: fixture.companyId,
+      actorType: "user",
+      actorId: "board-user",
+      request,
+    }));
+    const settled = await Promise.allSettled(calls);
+    const fulfilled = settled.filter((entry): entry is PromiseFulfilledResult<any> => entry.status === "fulfilled");
+    expect(fulfilled).toHaveLength(2);
+    expect(fulfilled[0].value).toEqual(fulfilled[1].value);
+    const audit = await adminDb.select().from(activityLog).where(eq(activityLog.action, "agent.runtime_session_reset_sessions"));
+    expect(audit).toHaveLength(1);
+    const [agent] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(agent.sessionResetEpoch).toBe(fixture.epoch + 1);
+    const requests = await adminDb.select().from(agentSessionResetRequests);
+    const tombstones = await adminDb.select().from(agentSessionResetRequestTombstones);
+    expect(requests).toHaveLength(1);
+    expect(tombstones).toHaveLength(1);
+  });
+
+  it("serializes concurrent different request ids so only one commits", async () => {
+    const first = inputForFixture(fixture);
+    const second = inputForFixture(fixture);
+    const settled = await Promise.allSettled([first, second].map((request) => service.resetSessions({
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      companyId: fixture.companyId,
+      actorType: "user",
+      actorId: "board-user",
+      request,
+    })));
+    expect(settled.filter((entry) => entry.status === "fulfilled")).toHaveLength(1);
+    const rejected = settled.filter((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+    expect(rejected).toHaveLength(1);
+    const error = rejected[0].reason;
+    expect(error).toBeInstanceOf(HttpError);
+    expect((error as HttpError).status).toBe(409);
+    expect(["precondition_agent_state", "precondition_target_set"]).toContain(
+      ((error as HttpError).details as Record<string, unknown>)?.code,
+    );
+    const audit = await adminDb.select().from(activityLog).where(eq(activityLog.action, "agent.runtime_session_reset_sessions"));
+    expect(audit).toHaveLength(1);
+    const [agent] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(agent.sessionResetEpoch).toBe(fixture.epoch + 1);
+  });
+
+  it("rolls back all partial writes when the audit insert fails after sessions, runtime, and epoch writes", async () => {
+    await adminDb.execute(sql`
+      create function public._fail_reset_audit() returns trigger language plpgsql as $$
+      begin
+        if new.action = 'agent.runtime_session_reset_sessions' then
+          raise exception 'injected audit failure' using errcode = 'P0001';
+        end if;
+        return new;
+      end $$;
+    `);
+    await adminDb.execute(sql`
+      create trigger _fail_reset_audit before insert on public.activity_log
+      for each row execute function public._fail_reset_audit()
+    `);
+    try {
+      await expect(service.resetSessions({
+        agentId: GUARDED_SESSION_RESET_AGENT_ID,
+        companyId: fixture.companyId,
+        actorType: "user",
+        actorId: "board-user",
+        request: inputForFixture(fixture),
+      })).rejects.toThrow();
+    } finally {
+      await adminDb.execute(sql`drop trigger _fail_reset_audit on public.activity_log`);
+      await adminDb.execute(sql`drop function public._fail_reset_audit()`);
+    }
+    const sessions = await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(sessions).toHaveLength(10);
+    const [runtime] = await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(runtime.sessionId).toBe(fixture.runtimeSessionId);
+    expect(runtime.lastError).toBe("raw error must not be read");
+    const [agent] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(agent.sessionResetEpoch).toBe(fixture.epoch);
+    expect(await adminDb.select().from(agentSessionResetRequests)).toHaveLength(0);
+    expect(await adminDb.select().from(agentSessionResetRequestTombstones)).toHaveLength(0);
+    expect(await adminDb.select().from(activityLog)).toHaveLength(0);
+  });
+
+  it("rejects partial target state with a fresh key and preserves post-reset sessions and unrelated agent state on replay", async () => {
+    const otherAgentId = randomUUID();
+    const otherSessionId = `other-${randomUUID()}`;
+    await adminDb.insert(agents).values({
+      id: otherAgentId,
+      companyId: fixture.companyId,
+      name: "Unrelated agent",
+      adapterType: GUARDED_SESSION_RESET_ADAPTER_TYPE,
+      status: "idle",
+      lifecycleState: "ready",
+      lifecycleVersion: 1,
+    });
+    await adminDb.insert(agentRuntimeState).values({
+      agentId: otherAgentId,
+      companyId: fixture.companyId,
+      adapterType: GUARDED_SESSION_RESET_ADAPTER_TYPE,
+      sessionId: otherSessionId,
+      lastError: "unrelated error",
+      stateJson: { keep: true },
+    });
+    const request = inputForFixture(fixture);
+    const first = await service.resetSessions({
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      companyId: fixture.companyId,
+      actorType: "user",
+      actorId: "board-user",
+      request,
+    });
+    const newSessionId = randomUUID();
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        insert into agent_task_sessions (id, company_id, agent_id, adapter_type, task_key, session_display_id)
+        values (${newSessionId}::uuid, ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${GUARDED_SESSION_RESET_ADAPTER_TYPE}, ${TARGETS[0]}, 'ses_post_reset')
+      `);
+    });
+    const replay = await service.resetSessions({
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      companyId: fixture.companyId,
+      actorType: "user",
+      actorId: "board-user",
+      request,
+    });
+    expect(replay).toEqual(first);
+    const postReset = await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, newSessionId));
+    expect(postReset).toHaveLength(1);
+    const [otherRuntime] = await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, otherAgentId));
+    expect(otherRuntime.sessionId).toBe(otherSessionId);
+    expect(otherRuntime.lastError).toBe("unrelated error");
+    expect(otherRuntime.stateJson).toEqual({ keep: true });
+    const [runtime] = await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(runtime.stateJson).toEqual({ preserve: "me" });
+
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`delete from agent_task_sessions where id = ${newSessionId}`);
+    });
+    const [agentBefore] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    const requestMissing = inputForFixture(fixture, { expectedSessionResetEpoch: agentBefore.sessionResetEpoch });
+    await resetAndExpectFailure(requestMissing, 409, "precondition_target_set");
+    const [agentAfter] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(agentAfter.sessionResetEpoch).toBe(agentBefore.sessionResetEpoch);
+  });
+
+  it("replays near the expiry boundary and refuses at the boundary without mutation", async () => {
+    const request = inputForFixture(fixture);
+    const first = await service.resetSessions({
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      companyId: fixture.companyId,
+      actorType: "user",
+      actorId: "board-user",
+      request,
+    });
+    const near = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000 + 60_000);
+    await adminDb.update(agentSessionResetRequests)
+      .set({ committedAt: near })
+      .where(eq(agentSessionResetRequests.requestId, request.requestId));
+    await adminDb.update(agentSessionResetRequestTombstones)
+      .set({ committedAt: near })
+      .where(eq(agentSessionResetRequestTombstones.requestId, request.requestId));
+    const replay = await service.resetSessions({
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      companyId: fixture.companyId,
+      actorType: "user",
+      actorId: "board-user",
+      request,
+    });
+    expect(replay).toEqual(first);
+
+    const expired = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000);
+    await adminDb.update(agentSessionResetRequests)
+      .set({ committedAt: expired })
+      .where(eq(agentSessionResetRequests.requestId, request.requestId));
+    await resetAndExpectFailure(request, 409, "idempotency_result_expired");
+    const audit = await adminDb.select().from(activityLog).where(eq(activityLog.action, "agent.runtime_session_reset_sessions"));
+    expect(audit).toHaveLength(1);
+    const [agent] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(agent.sessionResetEpoch).toBe(fixture.epoch + 1);
+  });
+
+  it("minimizes runtime reads and never materializes raw last_error or state_json", async () => {
+    const source = readFileSync(new URL("../services/heartbeat/guarded-session-reset.ts", import.meta.url), "utf8");
+    expect(source).not.toMatch(/\.select\(\)\s*\n?\s*\.from\(\s*agentRuntimeState/);
+    expect(source).not.toContain("stateJson");
+    expect(source).not.toMatch(/runtime\.lastError\b/);
+    expect(source).toContain("lastErrorIsNull");
+    expect(source).toMatch(/lastError\} is null/);
+  });
+
+  it("maps every cascading foreign-key action that can mutate a protected queue row", async () => {
+    const rows = await adminDb.execute<{
+      conname: string;
+      referencing: string;
+      referenced: string;
+      confdeltype: string;
+      confupdtype: string;
+    }>(sql`
+      select con.conname,
+        rn.nspname || '.' || rc.relname as referencing,
+        fn.nspname || '.' || fc.relname as referenced,
+        con.confdeltype::text as confdeltype,
+        con.confupdtype::text as confupdtype
+      from pg_constraint con
+      join pg_class rc on rc.oid = con.conrelid
+      join pg_namespace rn on rn.oid = rc.relnamespace
+      join pg_class fc on fc.oid = con.confrelid
+      join pg_namespace fn on fn.oid = fc.relnamespace
+      where con.contype = 'f'
+        and rc.relname in ('heartbeat_runs', 'agent_wakeup_requests')
+        and (con.confdeltype <> 'a' or con.confupdtype <> 'a')
+      order by con.conname
+    `);
+    expect(rows.map((row) => `${row.conname}:${row.confdeltype}:${row.confupdtype}`)).toEqual([
+      "heartbeat_runs_issue_id_issues_id_fk:n:a",
+      "heartbeat_runs_retry_of_run_id_heartbeat_runs_id_fk:n:a",
+    ]);
+  });
+
+  it("denies a parent issue SET NULL cascade into a protected queue row without a capability", async () => {
+    const issueId = TARGETS[0];
+    const runId = randomUUID();
+    await adminDb.execute(sql`update agents set session_write_guard = 'observe' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
+    await adminDb.update(agentSessionFenceCutovers).set({ enforcedAt: null }).where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    await adminDb.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      status: "succeeded",
+      issueId,
+      scopeKind: "issue",
+    });
+    await adminDb.execute(sql`update agents set session_write_guard = 'enforced' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
+    await adminDb.update(agentSessionFenceCutovers).set({ enforcedAt: new Date() }).where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    await expect(appDb.execute(sql`delete from issues where id = ${issueId}`)
+      .catch((error) => { throw error; })).rejects.toMatchObject({ cause: { code: expect.stringMatching(/^(PC001|42501)$/) } });
+    const [run] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run.issueId).toBe(issueId);
+    const [issue] = await adminDb.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toBeTruthy();
+  });
+
+  it("keeps privileged fence entry points closed to paperclip_app", async () => {
+    await expect(appDb.execute(sql`set role paperclip_fenced`)).rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`select paperclip_fence.issue_capability(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid)`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`select * from paperclip_fence.agent_fence_capabilities`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`update agents set session_write_guard = 'observe' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`insert into agent_session_fence_cutovers(company_id, agent_id) values (${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid)`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+  });
+
+  it("makes the wakeup finalizer terminal-only and idempotent", async () => {
+    const wakeId = randomUUID();
+    await adminDb.execute(sql`update agents set session_write_guard = 'observe' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
+    await adminDb.update(agentSessionFenceCutovers).set({ enforcedAt: null }).where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    await adminDb.insert(agentWakeupRequests).values({
+      id: wakeId,
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      source: "test",
+      status: "queued",
+    });
+    await adminDb.execute(sql`update agents set session_write_guard = 'enforced' where id = ${GUARDED_SESSION_RESET_AGENT_ID}`);
+    await adminDb.update(agentSessionFenceCutovers).set({ enforcedAt: new Date() }).where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    await expect(appDb.execute(sql`
+      select public.finalize_wakeup_request(${wakeId}::uuid, ${fixture.companyId}::uuid,
+        ${GUARDED_SESSION_RESET_AGENT_ID}::uuid, 'queued', 'queued')
+    `)).rejects.toMatchObject({ cause: { code: "PC001" } });
+    const first = await appDb.execute<{ finalized: boolean }>(sql`
+      select public.finalize_wakeup_request(${wakeId}::uuid, ${fixture.companyId}::uuid,
+        ${GUARDED_SESSION_RESET_AGENT_ID}::uuid, 'queued', 'completed') as finalized
+    `);
+    expect(first[0]?.finalized).toBe(true);
+    const replay = await appDb.execute<{ finalized: boolean }>(sql`
+      select public.finalize_wakeup_request(${wakeId}::uuid, ${fixture.companyId}::uuid,
+        ${GUARDED_SESSION_RESET_AGENT_ID}::uuid, 'completed', 'completed') as finalized
+    `);
+    expect(replay[0]?.finalized).toBe(true);
+    const [wake] = await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(wake.status).toBe("completed");
   });
 });

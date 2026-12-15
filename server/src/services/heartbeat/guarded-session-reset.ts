@@ -72,6 +72,7 @@ export type GuardedSessionResetResult = {
 type GuardedSessionResetOptions = {
   fencedDb?: Db | null;
   now?: () => Date;
+  lockTimeoutMs?: number;
 };
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -192,7 +193,13 @@ async function findRequest(
   requestId: string,
 ) {
   return tx
-    .select()
+    .select({
+      requestId: agentSessionResetRequests.requestId,
+      requestHash: agentSessionResetRequests.requestHash,
+      state: agentSessionResetRequests.state,
+      resultJson: agentSessionResetRequests.resultJson,
+      committedAt: agentSessionResetRequests.committedAt,
+    })
     .from(agentSessionResetRequests)
     .where(
       and(
@@ -212,7 +219,11 @@ async function findTombstone(
   requestId: string,
 ) {
   return tx
-    .select()
+    .select({
+      requestId: agentSessionResetRequestTombstones.requestId,
+      requestHash: agentSessionResetRequestTombstones.requestHash,
+      committedAt: agentSessionResetRequestTombstones.committedAt,
+    })
     .from(agentSessionResetRequestTombstones)
     .where(
       and(
@@ -300,18 +311,26 @@ async function verifyPostconditions(
   }
 
   const runtime = await tx
-    .select()
+    .select({
+      sessionId: agentRuntimeState.sessionId,
+      lastErrorIsNull: sql<boolean>`${agentRuntimeState.lastError} is null`.as("last_error_is_null"),
+    })
     .from(agentRuntimeState)
     .where(and(eq(agentRuntimeState.companyId, companyId), eq(agentRuntimeState.agentId, agentId)))
     .then((rows) => rows[0] ?? null);
-  if (!runtime || runtime.sessionId !== null || runtime.lastError !== null) {
+  if (!runtime || runtime.sessionId !== null || runtime.lastErrorIsNull !== true) {
     failure(503, "transaction_aborted", "Postcondition failed: runtime pointer was not cleared.", {
       state: "indeterminate",
     });
   }
 
   const agent = await tx
-    .select()
+    .select({
+      sessionResetEpoch: agents.sessionResetEpoch,
+      status: agents.status,
+      lifecycleState: agents.lifecycleState,
+      lifecycleVersion: agents.lifecycleVersion,
+    })
     .from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)))
     .then((rows) => rows[0] ?? null);
@@ -364,13 +383,22 @@ export function createGuardedSessionResetService(
       const fencedDb = resolveFencedDb(options);
 
       return fencedDb.transaction(async (tx) => {
-        await tx.execute(sql`set local lock_timeout = '5s'`);
+        const lockTimeoutMs = Math.max(1, Math.floor(options.lockTimeoutMs ?? 5000));
+        await tx.execute(sql`select set_config('lock_timeout', ${`${lockTimeoutMs}ms`}, true)`);
         await tx.execute(sql`set local statement_timeout = '30s'`);
 
         await assertFencedSession(tx);
 
         const agent = await tx
-          .select()
+          .select({
+            id: agents.id,
+            companyId: agents.companyId,
+            status: agents.status,
+            lifecycleState: agents.lifecycleState,
+            lifecycleVersion: agents.lifecycleVersion,
+            adapterType: agents.adapterType,
+            sessionResetEpoch: agents.sessionResetEpoch,
+          })
           .from(agents)
           .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
           .for("update")
@@ -447,7 +475,11 @@ export function createGuardedSessionResetService(
         await assertNoLiveWork(tx, input.companyId, input.agentId);
 
         const issueRows = await tx
-          .select()
+          .select({
+            id: issues.id,
+            identifier: issues.identifier,
+            status: issues.status,
+          })
           .from(issues)
           .where(
             and(
@@ -481,7 +513,11 @@ export function createGuardedSessionResetService(
         }
 
         const sessionRows = await tx
-          .select()
+          .select({
+            id: agentTaskSessions.id,
+            taskKey: agentTaskSessions.taskKey,
+            sessionDisplayId: agentTaskSessions.sessionDisplayId,
+          })
           .from(agentTaskSessions)
           .where(
             and(
@@ -524,7 +560,10 @@ export function createGuardedSessionResetService(
         }
 
         const runtime = await tx
-          .select()
+          .select({
+            adapterType: agentRuntimeState.adapterType,
+            sessionId: agentRuntimeState.sessionId,
+          })
           .from(agentRuntimeState)
           .where(and(eq(agentRuntimeState.companyId, input.companyId), eq(agentRuntimeState.agentId, input.agentId)))
           .for("update")

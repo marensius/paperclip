@@ -4,6 +4,8 @@ CREATE TABLE "agent_session_fence_cutovers" (
 	"state" text DEFAULT 'draining' NOT NULL,
 	"cutover_marker" timestamp with time zone,
 	"enforced_at" timestamp with time zone,
+	"drain_sample_1_at" timestamp with time zone,
+	"drain_sample_2_at" timestamp with time zone,
 	"schema_version" text,
 	"policy_version" text,
 	"writer_inventory_digest" text,
@@ -74,6 +76,9 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'paperclip_app') THEN
     CREATE ROLE paperclip_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
   END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_read_all_stats') THEN
+    GRANT pg_read_all_stats TO paperclip_fence_owner;
+  END IF;
 END $$;
 --> statement-breakpoint
 CREATE SCHEMA IF NOT EXISTS paperclip_fence AUTHORIZATION paperclip_fence_owner;
@@ -93,6 +98,11 @@ CREATE TABLE paperclip_fence.queue_transition_status_policy (
   status text NOT NULL,
   is_terminal boolean NOT NULL,
   PRIMARY KEY (table_name, status)
+);
+--> statement-breakpoint
+CREATE TABLE paperclip_fence.schema_pins (
+  key text PRIMARY KEY,
+  value text NOT NULL
 );
 --> statement-breakpoint
 INSERT INTO paperclip_fence.queue_transition_status_policy (table_name, status, is_terminal)
@@ -119,11 +129,29 @@ DECLARE
   heartbeat_admission text[] := ARRAY[
     'id', 'company_id', 'agent_id', 'scope_kind', 'issue_id', 'status',
     'invocation_source', 'responsible_user_id', 'wakeup_request_id',
-    'started_at', 'execution_control_deadline_at',
-    'cost_accounting_pending', 'runtime_mode', 'runner_instance_id',
-    'retry_of_run_id', 'process_loss_retry_count', 'scheduled_retry_at',
-    'scheduled_retry_attempt', 'scheduled_retry_reason', 'issue_comment_status',
-    'issue_comment_retry_queued_at', 'next_action', 'session_reset_epoch'
+    'started_at', 'execution_control_deadline_at', 'runtime_mode',
+    'runner_instance_id', 'retry_of_run_id', 'process_loss_retry_count',
+    'scheduled_retry_at', 'scheduled_retry_attempt', 'scheduled_retry_reason',
+    'issue_comment_status', 'issue_comment_retry_queued_at', 'next_action',
+    'session_reset_epoch', 'active_identity_context_id',
+    'controller_lease_expires_at', 'trigger_detail', 'continuation_attempt'
+  ];
+  heartbeat_benign text[] := ARRAY[
+    'finished_at', 'error', 'external_run_id', 'context_snapshot', 'created_at',
+    'updated_at', 'exit_code', 'signal', 'usage_json', 'result_json',
+    'session_id_before', 'session_id_after', 'log_store', 'log_ref', 'log_bytes',
+    'log_sha256', 'log_compressed', 'stdout_excerpt', 'stderr_excerpt',
+    'error_code', 'process_pid', 'process_group_id', 'process_started_at',
+    'last_output_at', 'last_output_seq', 'last_output_stream', 'last_output_bytes',
+    'issue_comment_satisfied_by_comment_id', 'liveness_state', 'liveness_reason',
+    'last_useful_action_at', 'runtime_mode_resolver_version', 'runtime_mode_reason',
+    'runtime_mode_resolved_at', 'runner_profile_json', 'native_session_id',
+    'native_issue_id', 'driver_kind', 'driver_version', 'completion_contract_id',
+    'completion_contract_sha256', 'next_event_seq', 'native_phase',
+    'native_phase_updated_at', 'cost_accounting_pending', 'cost_accounted_at',
+    'accounting_projection_version', 'accounting_last_attempt_at',
+    'accounting_last_error', 'accounting_attempt_count',
+    'execution_status_delivery_id', 'controller_boot_id', 'execution_stage'
   ];
   wakeup_admission text[] := ARRAY[
     'id', 'company_id', 'agent_id', 'source', 'trigger_detail', 'reason',
@@ -131,43 +159,112 @@ DECLARE
     'requested_by_actor_id', 'idempotency_key', 'run_id', 'requested_at',
     'claimed_at'
   ];
-  benign text[];
+  wakeup_benign text[] := ARRAY[
+    'finished_at', 'error', 'created_at', 'updated_at'
+  ];
   terminal text[];
+  v_table text;
+  v_admission text[];
+  v_benign text[];
+  v_actual text[];
 BEGIN
-  SELECT ARRAY(
-    SELECT isc.column_name
-    FROM information_schema.columns isc
-    WHERE isc.table_schema = 'public'
-      AND isc.table_name = 'heartbeat_runs'
-      AND isc.column_name <> ALL(heartbeat_admission)
-    ORDER BY isc.ordinal_position
-  ), ARRAY(
-    SELECT tsp.status
-    FROM paperclip_fence.queue_transition_status_policy tsp
-    WHERE tsp.table_name = 'heartbeat_runs' AND tsp.is_terminal
-    ORDER BY tsp.status
-  ) INTO benign, terminal;
-  INSERT INTO paperclip_fence.queue_transition_policy
-    (table_name, admission_columns, benign_columns, terminal_statuses, policy_version)
-  VALUES ('heartbeat_runs', heartbeat_admission, benign, terminal, 'v1');
-
-  SELECT ARRAY(
-    SELECT isc.column_name
-    FROM information_schema.columns isc
-    WHERE isc.table_schema = 'public'
-      AND isc.table_name = 'agent_wakeup_requests'
-      AND isc.column_name <> ALL(wakeup_admission)
-    ORDER BY isc.ordinal_position
-  ), ARRAY(
-    SELECT tsp.status
-    FROM paperclip_fence.queue_transition_status_policy tsp
-    WHERE tsp.table_name = 'agent_wakeup_requests' AND tsp.is_terminal
-    ORDER BY tsp.status
-  ) INTO benign, terminal;
-  INSERT INTO paperclip_fence.queue_transition_policy
-    (table_name, admission_columns, benign_columns, terminal_statuses, policy_version)
-  VALUES ('agent_wakeup_requests', wakeup_admission, benign, terminal, 'v1');
+  FOREACH v_table IN ARRAY ARRAY['heartbeat_runs', 'agent_wakeup_requests'] LOOP
+    IF v_table = 'heartbeat_runs' THEN
+      v_admission := heartbeat_admission;
+      v_benign := heartbeat_benign;
+    ELSE
+      v_admission := wakeup_admission;
+      v_benign := wakeup_benign;
+    END IF;
+    SELECT ARRAY(
+      SELECT isc.column_name
+      FROM information_schema.columns isc
+      WHERE isc.table_schema = 'public' AND isc.table_name = v_table
+      ORDER BY isc.ordinal_position
+    ) INTO v_actual;
+    IF v_actual IS NULL OR cardinality(v_actual) = 0 THEN
+      RAISE EXCEPTION 'queue_policy_unclassified: missing table %', v_table;
+    END IF;
+    IF cardinality(v_admission) <> cardinality(ARRAY(SELECT DISTINCT unnest(v_admission)))
+       OR cardinality(v_benign) <> cardinality(ARRAY(SELECT DISTINCT unnest(v_benign))) THEN
+      RAISE EXCEPTION 'queue_policy_unclassified: duplicate column in % policy', v_table;
+    END IF;
+    IF EXISTS (SELECT unnest(v_admission) INTERSECT SELECT unnest(v_benign)) THEN
+      RAISE EXCEPTION 'queue_policy_unclassified: column in both sets for %', v_table;
+    END IF;
+    IF EXISTS (SELECT unnest(v_actual) EXCEPT SELECT unnest(v_admission || v_benign))
+       OR EXISTS (SELECT unnest(v_admission || v_benign) EXCEPT SELECT unnest(v_actual)) THEN
+      RAISE EXCEPTION 'queue_policy_unclassified: schema drift for %; classify every column explicitly', v_table;
+    END IF;
+    SELECT ARRAY(
+      SELECT tsp.status
+      FROM paperclip_fence.queue_transition_status_policy tsp
+      WHERE tsp.table_name = v_table AND tsp.is_terminal
+      ORDER BY tsp.status
+    ) INTO terminal;
+    INSERT INTO paperclip_fence.queue_transition_policy
+      (table_name, admission_columns, benign_columns, terminal_statuses, policy_version)
+    VALUES (v_table, v_admission, v_benign, terminal, 'v1');
+  END LOOP;
 END $$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION paperclip_fence.queue_policy_digest()
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+  SELECT encode(sha256(convert_to(
+    COALESCE((
+      SELECT string_agg(
+        concat_ws('|', table_name, array_to_string(admission_columns, ','),
+          array_to_string(benign_columns, ','), array_to_string(terminal_statuses, ','),
+          policy_version),
+        ';' ORDER BY table_name
+      )
+      FROM paperclip_fence.queue_transition_policy
+    ), '')
+    || '#'
+    || COALESCE((
+      SELECT string_agg(
+        concat_ws('|', table_name, status, is_terminal::text),
+        ';' ORDER BY table_name, status
+      )
+      FROM paperclip_fence.queue_transition_status_policy
+    ), ''),
+    'UTF8'
+  )), 'hex');
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION paperclip_fence.protected_fk_digest()
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+  SELECT encode(sha256(convert_to(
+    COALESCE((
+      SELECT string_agg(
+        concat_ws('|', con.conname,
+          rn.nspname || '.' || rc.relname,
+          fn.nspname || '.' || fc.relname,
+          con.confdeltype::text, con.confupdtype::text),
+        ';' ORDER BY con.conname
+      )
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class rc ON rc.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+      JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid
+      JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace
+      WHERE con.contype = 'f'
+        AND (
+          (rn.nspname = 'public' AND rc.relname IN ('heartbeat_runs', 'agent_wakeup_requests'))
+          OR (fn.nspname = 'public' AND fc.relname IN ('heartbeat_runs', 'agent_wakeup_requests'))
+        )
+    ), ''),
+    'UTF8'
+  )), 'hex');
+$$;
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION paperclip_fence.result_is_expired(
   committed_at timestamptz,
@@ -273,6 +370,8 @@ DECLARE
   v_key text;
   v_old_value text;
   v_new_value text;
+  v_old_status text;
+  v_new_status text;
 BEGIN
   IF p_old IS NULL OR p_new IS NULL THEN RETURN false; END IF;
   SELECT admission_columns, terminal_statuses INTO v_admission, v_terminal
@@ -280,7 +379,20 @@ BEGIN
   WHERE table_name = p_table_name;
   IF v_admission IS NULL OR v_terminal IS NULL THEN RETURN false; END IF;
 
-  IF p_old->>'status' = p_new->>'status' THEN
+  v_old_status := p_old->>'status';
+  v_new_status := p_new->>'status';
+  IF v_old_status IS NULL OR v_new_status IS NULL THEN RETURN false; END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM paperclip_fence.queue_transition_status_policy sp
+    WHERE sp.table_name = p_table_name AND sp.status = v_old_status
+  ) OR NOT EXISTS (
+    SELECT 1 FROM paperclip_fence.queue_transition_status_policy sp
+    WHERE sp.table_name = p_table_name AND sp.status = v_new_status
+  ) THEN
+    RETURN false;
+  END IF;
+
+  IF v_old_status = v_new_status THEN
     FOREACH v_key IN ARRAY v_admission LOOP
       v_old_value := p_old->>v_key;
       v_new_value := p_new->>v_key;
@@ -289,7 +401,7 @@ BEGIN
     RETURN true;
   END IF;
 
-  IF NOT (p_new->>'status' = ANY(v_terminal)) THEN RETURN false; END IF;
+  IF NOT (v_new_status = ANY(v_terminal)) THEN RETURN false; END IF;
   IF p_old->>'company_id' IS DISTINCT FROM p_new->>'company_id' THEN RETURN false; END IF;
   IF p_old->>'agent_id' IS DISTINCT FROM p_new->>'agent_id' THEN RETURN false; END IF;
   IF (p_old ? 'session_reset_epoch') AND (p_old->>'session_reset_epoch' IS DISTINCT FROM p_new->>'session_reset_epoch') THEN
@@ -302,8 +414,7 @@ BEGIN
     IF v_old_value IS DISTINCT FROM v_new_value THEN RETURN false; END IF;
   END LOOP;
   RETURN true;
-END $$;
---> statement-breakpoint
+END $$;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION paperclip_fence.assert_agent_session_fence()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -335,12 +446,14 @@ BEGIN
 
   SELECT a.session_write_guard, a.company_id INTO v_guard, v_agent_company
   FROM public.agents a
-  WHERE a.id = v_agent_id;
+  WHERE a.id = v_agent_id AND a.company_id = v_company_id;
   SELECT c.enforced_at INTO v_enforced_at
   FROM public.agent_session_fence_cutovers c
   WHERE c.company_id = COALESCE(v_agent_company, v_company_id) AND c.agent_id = v_agent_id;
 
-  IF COALESCE(v_guard, 'observe') = 'observe' AND v_enforced_at IS NULL THEN
+  IF v_agent_company IS NOT NULL
+     AND COALESCE(v_guard, 'observe') = 'observe'
+     AND v_enforced_at IS NULL THEN
     IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
   END IF;
 
@@ -377,6 +490,273 @@ BEGIN
   RAISE EXCEPTION 'truncate_forbidden' USING ERRCODE = 'PC003';
 END $$;
 --> statement-breakpoint
+CREATE OR REPLACE FUNCTION paperclip_fence.assert_fence_catalog_integrity()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_owner text;
+  v_rolcanlogin boolean;
+  v_rolsuper boolean;
+  v_pin text;
+  v_fn text;
+  v_oid oid;
+  v_table text;
+  v_actual text[];
+  v_admission text[];
+  v_benign text[];
+  v_cnt integer;
+  v_role text;
+  v_trig record;
+BEGIN
+  IF session_user <> 'paperclip_fenced' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF pg_has_role('paperclip_app', 'paperclip_fenced', 'member')
+     OR pg_has_role('paperclip_app', 'paperclip_fence_owner', 'member')
+     OR pg_has_role('paperclip_fenced', 'paperclip_app', 'member') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+
+  SELECT rolcanlogin, rolsuper INTO v_rolcanlogin, v_rolsuper
+  FROM pg_roles WHERE rolname = 'paperclip_fence_owner';
+  IF NOT FOUND OR v_rolcanlogin OR v_rolsuper THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT rolcanlogin, rolsuper INTO v_rolcanlogin, v_rolsuper
+  FROM pg_roles WHERE rolname = 'paperclip_fenced';
+  IF NOT FOUND OR NOT v_rolcanlogin OR v_rolsuper THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT rolcanlogin, rolsuper INTO v_rolcanlogin, v_rolsuper
+  FROM pg_roles WHERE rolname = 'paperclip_app';
+  IF NOT FOUND OR NOT v_rolcanlogin OR v_rolsuper THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+
+  SELECT pg_get_userbyid(nspowner) INTO v_owner
+  FROM pg_namespace WHERE nspname = 'paperclip_fence';
+  IF v_owner IS DISTINCT FROM 'paperclip_fence_owner' THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+
+  SELECT value INTO v_pin FROM paperclip_fence.schema_pins WHERE key = 'policy_version';
+  IF v_pin IS DISTINCT FROM 'v1' THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT value INTO v_pin FROM paperclip_fence.schema_pins WHERE key = 'queue_policy_digest';
+  IF v_pin IS NULL OR paperclip_fence.queue_policy_digest() IS DISTINCT FROM v_pin THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT value INTO v_pin FROM paperclip_fence.schema_pins WHERE key = 'protected_fk_digest';
+  IF v_pin IS NULL OR paperclip_fence.protected_fk_digest() IS DISTINCT FROM v_pin THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT value INTO v_pin FROM paperclip_fence.schema_pins WHERE key = 'writer_inventory_digest';
+  IF v_pin IS DISTINCT FROM 's1-writer-inventory-v1' THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+
+  FOREACH v_table IN ARRAY ARRAY['heartbeat_runs', 'agent_wakeup_requests'] LOOP
+    SELECT admission_columns, benign_columns INTO v_admission, v_benign
+    FROM paperclip_fence.queue_transition_policy
+    WHERE table_name = v_table;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+    SELECT array_agg(column_name::text ORDER BY ordinal_position) INTO v_actual
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = v_table;
+    IF v_actual IS NULL
+       OR cardinality(v_admission) <> cardinality(ARRAY(SELECT DISTINCT unnest(v_admission)))
+       OR cardinality(v_benign) <> cardinality(ARRAY(SELECT DISTINCT unnest(v_benign)))
+       OR EXISTS (SELECT unnest(v_admission) INTERSECT SELECT unnest(v_benign))
+       OR EXISTS (SELECT unnest(v_actual) EXCEPT SELECT unnest(v_admission || v_benign))
+       OR EXISTS (SELECT unnest(v_admission || v_benign) EXCEPT SELECT unnest(v_actual)) THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM paperclip_fence.queue_transition_status_policy WHERE table_name = v_table
+    ) THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+  END LOOP;
+
+  FOREACH v_table IN ARRAY ARRAY[
+    'agent_task_sessions', 'agent_runtime_state', 'heartbeat_runs', 'agent_wakeup_requests'
+  ] LOOP
+    SELECT pg_get_userbyid(c.relowner) INTO v_owner
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = v_table;
+    IF v_owner IS DISTINCT FROM 'paperclip_fence_owner' THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+  END LOOP;
+
+  FOR v_trig IN
+    SELECT * FROM (VALUES
+      ('heartbeat_runs', 'assert_agent_session_fence', 'paperclip_fence.assert_agent_session_fence()', 31),
+      ('heartbeat_runs', 'reject_protected_truncate', 'paperclip_fence.reject_protected_truncate()', 34),
+      ('agent_wakeup_requests', 'assert_agent_session_fence', 'paperclip_fence.assert_agent_session_fence()', 31),
+      ('agent_wakeup_requests', 'reject_protected_truncate', 'paperclip_fence.reject_protected_truncate()', 34),
+      ('agent_task_sessions', 'assert_agent_session_fence', 'paperclip_fence.assert_agent_session_fence()', 31),
+      ('agent_task_sessions', 'reject_protected_truncate', 'paperclip_fence.reject_protected_truncate()', 34),
+      ('agent_runtime_state', 'assert_agent_session_fence', 'paperclip_fence.assert_agent_session_fence()', 31),
+      ('agent_runtime_state', 'reject_protected_truncate', 'paperclip_fence.reject_protected_truncate()', 34)
+    ) AS expected(table_name, trigger_name, function_name, expected_type)
+  LOOP
+    SELECT count(*) INTO v_cnt
+    FROM pg_trigger t
+    WHERE t.tgrelid = format('public.%I', v_trig.table_name)::regclass
+      AND t.tgname = v_trig.trigger_name
+      AND NOT t.tgisinternal
+      AND t.tgenabled = 'O'
+      AND t.tgtype = v_trig.expected_type
+      AND t.tgfoid = v_trig.function_name::regprocedure;
+    IF v_cnt <> 1 THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+  END LOOP;
+
+  FOREACH v_fn IN ARRAY ARRAY[
+    'paperclip_fence.issue_capability(uuid,uuid)',
+    'paperclip_fence.capability_is_valid(uuid,uuid)',
+    'paperclip_fence.queue_transition_is_safe(text,jsonb,jsonb)',
+    'paperclip_fence.assert_agent_session_fence()',
+    'paperclip_fence.reject_protected_truncate()',
+    'paperclip_fence.assert_fence_catalog_integrity()',
+    'paperclip_fence.assert_fence_integrity(uuid,uuid)',
+    'paperclip_fence.queue_policy_digest()',
+    'paperclip_fence.protected_fk_digest()',
+    'paperclip_fence.result_is_expired(timestamptz,timestamptz)',
+    'paperclip_fence.expire_session_reset_results(timestamptz)',
+    'paperclip_fence.begin_cutover(uuid,uuid,text,text,text,text)',
+    'paperclip_fence.sample_cutover_drain(uuid,uuid,uuid[],timestamptz)',
+    'paperclip_fence.enforce_cutover(uuid,uuid,text,text,text,text)',
+    'paperclip_fence.record_cutover_negative_check(uuid,uuid,text)',
+    'public.finalize_run_status(uuid,uuid,uuid,text,text)',
+    'public.finalize_wakeup_request(uuid,uuid,uuid,text,text)'
+  ] LOOP
+    v_oid := to_regprocedure(v_fn);
+    IF v_oid IS NULL THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+    SELECT pg_get_userbyid(p.proowner) INTO v_owner FROM pg_proc p WHERE p.oid = v_oid;
+    IF v_owner IS DISTINCT FROM 'paperclip_fence_owner' THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+    SELECT value INTO v_pin FROM paperclip_fence.schema_pins WHERE key = 'fn:' || v_fn;
+    IF v_pin IS NULL OR v_pin IS DISTINCT FROM md5(pg_get_functiondef(v_oid)) THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+  END LOOP;
+
+  FOREACH v_table IN ARRAY ARRAY[
+    'agent_task_sessions', 'agent_runtime_state', 'heartbeat_runs', 'agent_wakeup_requests'
+  ] LOOP
+    IF EXISTS (
+      SELECT 1
+      FROM pg_class c, aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
+      WHERE c.oid = format('public.%I', v_table)::regclass
+        AND a.grantee = 0
+        AND a.privilege_type = 'TRUNCATE'
+    ) THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+    FOR v_role IN
+      SELECT rolname FROM pg_roles
+      WHERE rolname <> 'paperclip_fence_owner' AND NOT rolsuper
+    LOOP
+      IF has_table_privilege(v_role, format('public.%I', v_table), 'TRUNCATE') THEN
+        RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+      END IF;
+    END LOOP;
+    IF has_table_privilege('paperclip_fenced', format('public.%I', v_table), 'TRUNCATE') THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+  END LOOP;
+
+  IF has_schema_privilege('paperclip_app', 'paperclip_fence', 'USAGE') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  IF has_function_privilege('paperclip_app', 'paperclip_fence.issue_capability(uuid,uuid)', 'EXECUTE')
+     OR has_function_privilege('paperclip_app', 'paperclip_fence.assert_fence_integrity(uuid,uuid)', 'EXECUTE')
+     OR has_function_privilege('paperclip_app', 'paperclip_fence.assert_fence_catalog_integrity()', 'EXECUTE')
+     OR has_function_privilege('paperclip_app', 'paperclip_fence.expire_session_reset_results(timestamptz)', 'EXECUTE')
+     OR has_function_privilege('paperclip_app', 'paperclip_fence.begin_cutover(uuid,uuid,text,text,text,text)', 'EXECUTE')
+     OR has_function_privilege('paperclip_app', 'paperclip_fence.sample_cutover_drain(uuid,uuid,uuid[],timestamptz)', 'EXECUTE')
+     OR has_function_privilege('paperclip_app', 'paperclip_fence.enforce_cutover(uuid,uuid,text,text,text,text)', 'EXECUTE')
+     OR has_function_privilege('paperclip_app', 'paperclip_fence.record_cutover_negative_check(uuid,uuid,text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  IF has_column_privilege('paperclip_app', 'public.agents', 'session_write_guard', 'UPDATE')
+     OR has_column_privilege('paperclip_app', 'public.agents', 'session_reset_epoch', 'UPDATE') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  IF has_table_privilege('paperclip_app', 'public.agent_session_fence_cutovers', 'SELECT')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_fence_cutovers', 'INSERT')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_fence_cutovers', 'UPDATE')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_fence_cutovers', 'DELETE')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_requests', 'SELECT')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_requests', 'INSERT')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_requests', 'UPDATE')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_requests', 'DELETE')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_request_tombstones', 'SELECT')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_request_tombstones', 'INSERT')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_request_tombstones', 'UPDATE')
+     OR has_table_privilege('paperclip_app', 'public.agent_session_reset_request_tombstones', 'DELETE')
+     OR has_table_privilege('paperclip_app', 'paperclip_fence.agent_fence_capabilities', 'SELECT')
+     OR has_table_privilege('paperclip_app', 'paperclip_fence.agent_fence_capabilities', 'INSERT')
+     OR has_table_privilege('paperclip_app', 'paperclip_fence.agent_fence_capabilities', 'UPDATE')
+     OR has_table_privilege('paperclip_app', 'paperclip_fence.agent_fence_capabilities', 'DELETE')
+     OR has_table_privilege('paperclip_app', 'paperclip_fence.schema_pins', 'SELECT') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  IF NOT has_schema_privilege('paperclip_fenced', 'paperclip_fence', 'USAGE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.heartbeat_runs', 'INSERT')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.heartbeat_runs', 'UPDATE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.heartbeat_runs', 'DELETE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_wakeup_requests', 'INSERT')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_wakeup_requests', 'UPDATE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_wakeup_requests', 'DELETE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_task_sessions', 'INSERT')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_task_sessions', 'UPDATE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_task_sessions', 'DELETE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_runtime_state', 'INSERT')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_runtime_state', 'UPDATE')
+     OR NOT has_table_privilege('paperclip_fenced', 'public.agent_runtime_state', 'DELETE')
+     OR NOT has_function_privilege('paperclip_fenced', 'paperclip_fence.issue_capability(uuid,uuid)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  IF has_table_privilege('paperclip_fenced', 'public.agent_session_fence_cutovers', 'INSERT')
+     OR has_table_privilege('paperclip_fenced', 'public.agent_session_fence_cutovers', 'UPDATE')
+     OR has_table_privilege('paperclip_fenced', 'public.agent_session_fence_cutovers', 'DELETE') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+
+  FOREACH v_fn IN ARRAY ARRAY[
+    'paperclip_fence.issue_capability(uuid,uuid)',
+    'paperclip_fence.assert_fence_catalog_integrity()',
+    'paperclip_fence.assert_fence_integrity(uuid,uuid)',
+    'paperclip_fence.enforce_cutover(uuid,uuid,text,text,text,text)',
+    'paperclip_fence.begin_cutover(uuid,uuid,text,text,text,text)',
+    'paperclip_fence.sample_cutover_drain(uuid,uuid,uuid[],timestamptz)',
+    'paperclip_fence.assert_agent_session_fence()',
+    'paperclip_fence.reject_protected_truncate()'
+  ] LOOP
+    v_oid := to_regprocedure(v_fn);
+    IF EXISTS (
+      SELECT 1
+      FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+      WHERE p.oid = v_oid AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+    ) THEN
+      RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+    END IF;
+  END LOOP;
+END $$;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION paperclip_fence.assert_fence_integrity(
   p_company_id uuid,
   p_agent_id uuid
@@ -388,10 +768,15 @@ AS $$
 DECLARE
   v_guard text;
   v_cutover public.agent_session_fence_cutovers%ROWTYPE;
-  v_trigger_count integer;
+  v_pin_version text;
+  v_pin_digest text;
 BEGIN
   IF session_user <> 'paperclip_fenced' THEN
     RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  PERFORM paperclip_fence.assert_fence_catalog_integrity();
+  IF NOT paperclip_fence.capability_is_valid(p_company_id, p_agent_id) THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
   END IF;
   SELECT a.session_write_guard INTO v_guard
   FROM public.agents a
@@ -402,56 +787,23 @@ BEGIN
   SELECT * INTO v_cutover
   FROM public.agent_session_fence_cutovers c
   WHERE c.company_id = p_company_id AND c.agent_id = p_agent_id;
+  SELECT value INTO v_pin_version FROM paperclip_fence.schema_pins WHERE key = 'policy_version';
+  SELECT value INTO v_pin_digest FROM paperclip_fence.schema_pins WHERE key = 'queue_policy_digest';
   IF NOT FOUND
-     OR v_cutover.state <> 'enforced'
+     OR v_cutover.state IS DISTINCT FROM 'enforced'
      OR v_cutover.enforced_at IS NULL
-     OR v_cutover.policy_version IS DISTINCT FROM 'v1'
+     OR v_cutover.policy_version IS DISTINCT FROM v_pin_version
+     OR v_cutover.queue_policy_digest IS DISTINCT FROM v_pin_digest
+     OR v_cutover.writer_inventory_digest IS DISTINCT FROM 's1-writer-inventory-v1'
+     OR v_cutover.drain_sample_1_at IS NULL
+     OR v_cutover.drain_sample_2_at IS NULL
+     OR v_cutover.drain_sample_2_at < v_cutover.drain_sample_1_at + interval '5 seconds'
      OR v_cutover.last_negative_check_result IS DISTINCT FROM 'pass'
      OR v_cutover.last_negative_check_at IS NULL
      OR v_cutover.last_negative_check_at < clock_timestamp() - interval '15 minutes' THEN
     RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
   END IF;
-  SELECT count(*) INTO v_trigger_count
-  FROM pg_trigger t
-  JOIN pg_class c ON c.oid = t.tgrelid
-  JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname = 'public'
-    AND c.relname IN ('agent_task_sessions', 'agent_runtime_state', 'heartbeat_runs', 'agent_wakeup_requests')
-    AND t.tgname IN ('assert_agent_session_fence', 'reject_protected_truncate')
-    AND t.tgenabled = 'O'
-    AND NOT t.tgisinternal;
-  IF v_trigger_count <> 8 THEN
-    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
-  END IF;
-  IF has_schema_privilege('paperclip_app', 'paperclip_fence', 'USAGE') THEN
-    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
-  END IF;
-  IF has_function_privilege('paperclip_app', 'paperclip_fence.issue_capability(uuid,uuid)', 'EXECUTE') THEN
-    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
-  END IF;
-  IF has_column_privilege('paperclip_app', 'public.agents', 'session_write_guard', 'UPDATE') THEN
-    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
-  END IF;
-  IF has_table_privilege('paperclip_app', 'public.heartbeat_runs', 'INSERT')
-     OR has_table_privilege('paperclip_app', 'public.heartbeat_runs', 'DELETE')
-     OR has_table_privilege('paperclip_app', 'public.agent_wakeup_requests', 'INSERT')
-     OR has_table_privilege('paperclip_app', 'public.agent_wakeup_requests', 'DELETE')
-     OR has_table_privilege('paperclip_app', 'public.agent_task_sessions', 'INSERT')
-     OR has_table_privilege('paperclip_app', 'public.agent_task_sessions', 'DELETE')
-     OR has_table_privilege('paperclip_app', 'public.agent_runtime_state', 'INSERT')
-     OR has_table_privilege('paperclip_app', 'public.agent_runtime_state', 'DELETE')
-     OR has_table_privilege('paperclip_app', 'public.agent_task_sessions', 'TRUNCATE')
-     OR has_table_privilege('paperclip_app', 'public.agent_runtime_state', 'TRUNCATE')
-     OR has_table_privilege('paperclip_app', 'public.heartbeat_runs', 'TRUNCATE')
-     OR has_table_privilege('paperclip_app', 'public.agent_wakeup_requests', 'TRUNCATE')
-     OR has_table_privilege('paperclip_fenced', 'public.agent_task_sessions', 'TRUNCATE')
-     OR has_table_privilege('paperclip_fenced', 'public.agent_runtime_state', 'TRUNCATE')
-     OR has_table_privilege('paperclip_fenced', 'public.heartbeat_runs', 'TRUNCATE')
-     OR has_table_privilege('paperclip_fenced', 'public.agent_wakeup_requests', 'TRUNCATE') THEN
-    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
-  END IF;
-END $$;
---> statement-breakpoint
+END $$;--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.finalize_run_status(
   p_run_id uuid,
   p_company_id uuid,
@@ -541,6 +893,174 @@ BEGIN
   RETURN v_count;
 END $$;
 --> statement-breakpoint
+CREATE OR REPLACE FUNCTION paperclip_fence.begin_cutover(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_policy_version text,
+  p_writer_inventory_digest text,
+  p_queue_policy_digest text,
+  p_enforced_by text
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_existing public.agent_session_fence_cutovers%ROWTYPE;
+  v_pin_version text;
+  v_pin_writer text;
+  v_pin_queue text;
+BEGIN
+  IF session_user <> 'paperclip_fenced' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.agents a
+    WHERE a.id = p_agent_id AND a.company_id = p_company_id
+  ) THEN
+    RAISE EXCEPTION 'precondition_agent_state' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT value INTO v_pin_version FROM paperclip_fence.schema_pins WHERE key = 'policy_version';
+  SELECT value INTO v_pin_writer FROM paperclip_fence.schema_pins WHERE key = 'writer_inventory_digest';
+  SELECT value INTO v_pin_queue FROM paperclip_fence.schema_pins WHERE key = 'queue_policy_digest';
+  IF p_policy_version IS DISTINCT FROM v_pin_version
+     OR p_writer_inventory_digest IS DISTINCT FROM v_pin_writer
+     OR p_queue_policy_digest IS DISTINCT FROM v_pin_queue THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT * INTO v_existing FROM public.agent_session_fence_cutovers
+  WHERE company_id = p_company_id AND agent_id = p_agent_id FOR UPDATE;
+  IF FOUND AND v_existing.enforced_at IS NOT NULL THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  INSERT INTO public.agent_session_fence_cutovers
+    (company_id, agent_id, state, cutover_marker, policy_version,
+     writer_inventory_digest, queue_policy_digest, enforced_by,
+     drain_sample_1_at, drain_sample_2_at)
+  VALUES
+    (p_company_id, p_agent_id, 'draining', clock_timestamp(), p_policy_version,
+     p_writer_inventory_digest, p_queue_policy_digest, p_enforced_by,
+     NULL, NULL)
+  ON CONFLICT (company_id, agent_id) DO UPDATE
+  SET state = 'draining',
+      cutover_marker = clock_timestamp(),
+      policy_version = excluded.policy_version,
+      writer_inventory_digest = excluded.writer_inventory_digest,
+      queue_policy_digest = excluded.queue_policy_digest,
+      enforced_by = excluded.enforced_by,
+      drain_sample_1_at = NULL,
+      drain_sample_2_at = NULL,
+      updated_at = clock_timestamp();
+END $$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION paperclip_fence.sample_cutover_drain(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_task_keys uuid[],
+  p_sample_at timestamptz DEFAULT clock_timestamp()
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_row public.agent_session_fence_cutovers%ROWTYPE;
+  v_count integer;
+  v_ok integer;
+  v_result integer := 1;
+BEGIN
+  IF session_user <> 'paperclip_fenced' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  SELECT * INTO v_row FROM public.agent_session_fence_cutovers
+  WHERE company_id = p_company_id AND agent_id = p_agent_id FOR UPDATE;
+  IF NOT FOUND OR v_row.state <> 'draining' OR v_row.enforced_at IS NOT NULL
+     OR v_row.cutover_marker IS NULL THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_prepared_xacts p WHERE p.database = current_database()
+  ) THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_stat_activity a
+    WHERE a.datname = current_database()
+      AND a.pid <> pg_backend_pid()
+      AND a.xact_start IS NOT NULL
+      AND a.xact_start < v_row.cutover_marker
+  ) THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT count(*) INTO v_count FROM public.heartbeat_runs r
+  WHERE r.company_id = p_company_id AND r.agent_id = p_agent_id
+    AND r.status IN ('queued', 'running', 'scheduled_retry');
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION 'precondition_live_or_queued_work' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT count(*) INTO v_count FROM public.agent_wakeup_requests w
+  WHERE w.company_id = p_company_id AND w.agent_id = p_agent_id
+    AND w.status IN ('queued', 'deferred_issue_execution', 'claimed');
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION 'precondition_live_or_queued_work' USING ERRCODE = 'PC002';
+  END IF;
+  IF p_task_keys IS NULL OR cardinality(p_task_keys) <> 10
+     OR cardinality(ARRAY(SELECT DISTINCT unnest(p_task_keys))) <> 10 THEN
+    RAISE EXCEPTION 'precondition_target_set' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT count(*) INTO v_count FROM public.issues i
+  WHERE i.company_id = p_company_id AND i.id = ANY(p_task_keys) AND i.status = 'done';
+  IF v_count <> 10 THEN
+    RAISE EXCEPTION 'precondition_target_set' USING ERRCODE = 'PC002';
+  END IF;
+  IF v_row.drain_sample_1_at IS NULL THEN
+    UPDATE public.agent_session_fence_cutovers
+    SET drain_sample_1_at = p_sample_at, updated_at = clock_timestamp()
+    WHERE company_id = p_company_id AND agent_id = p_agent_id;
+    RETURN 1;
+  END IF;
+  IF p_sample_at < v_row.drain_sample_1_at + interval '5 seconds' THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+  UPDATE public.agent_session_fence_cutovers
+  SET drain_sample_2_at = p_sample_at, updated_at = clock_timestamp()
+  WHERE company_id = p_company_id AND agent_id = p_agent_id;
+  RETURN 2;
+END $$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION paperclip_fence.record_cutover_negative_check(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_result text
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_row public.agent_session_fence_cutovers%ROWTYPE;
+BEGIN
+  IF session_user <> 'paperclip_fenced' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF p_result NOT IN ('pass', 'fail') THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT * INTO v_row FROM public.agent_session_fence_cutovers
+  WHERE company_id = p_company_id AND agent_id = p_agent_id FOR UPDATE;
+  IF NOT FOUND OR v_row.state <> 'enforced' OR v_row.enforced_at IS NULL THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+  IF p_result = 'pass' THEN
+    PERFORM paperclip_fence.assert_fence_catalog_integrity();
+  END IF;
+  UPDATE public.agent_session_fence_cutovers
+  SET last_negative_check_at = clock_timestamp(),
+      last_negative_check_result = p_result,
+      updated_at = clock_timestamp()
+  WHERE company_id = p_company_id AND agent_id = p_agent_id;
+END $$;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION paperclip_fence.enforce_cutover(
   p_company_id uuid,
   p_agent_id uuid,
@@ -554,54 +1074,86 @@ SECURITY DEFINER
 SET search_path = paperclip_fence, pg_catalog
 AS $$
 DECLARE
-  r record;
-  p record;
+  v_row public.agent_session_fence_cutovers%ROWTYPE;
+  v_tx_start timestamptz := now();
+  v_pin_version text;
+  v_pin_writer text;
+  v_pin_queue text;
+  v_role text;
 BEGIN
   IF session_user <> 'paperclip_fenced' THEN
     RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
   END IF;
+  LOCK TABLE public.agent_task_sessions, public.agent_runtime_state,
+    public.heartbeat_runs, public.agent_wakeup_requests
+    IN SHARE ROW EXCLUSIVE MODE;
+  IF NOT paperclip_fence.capability_is_valid(p_company_id, p_agent_id) THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  PERFORM paperclip_fence.assert_fence_catalog_integrity();
+  SELECT value INTO v_pin_version FROM paperclip_fence.schema_pins WHERE key = 'policy_version';
+  SELECT value INTO v_pin_writer FROM paperclip_fence.schema_pins WHERE key = 'writer_inventory_digest';
+  SELECT value INTO v_pin_queue FROM paperclip_fence.schema_pins WHERE key = 'queue_policy_digest';
+  IF p_policy_version IS DISTINCT FROM v_pin_version
+     OR p_writer_inventory_digest IS DISTINCT FROM v_pin_writer
+     OR p_queue_policy_digest IS DISTINCT FROM v_pin_queue THEN
+    RAISE EXCEPTION 'integrity_violation' USING ERRCODE = 'PC002';
+  END IF;
+  SELECT * INTO v_row FROM public.agent_session_fence_cutovers
+  WHERE company_id = p_company_id AND agent_id = p_agent_id FOR UPDATE;
+  IF NOT FOUND OR v_row.state <> 'draining' OR v_row.enforced_at IS NOT NULL
+     OR v_row.cutover_marker IS NULL
+     OR v_row.drain_sample_1_at IS NULL OR v_row.drain_sample_2_at IS NULL
+     OR v_row.drain_sample_2_at < v_row.drain_sample_1_at + interval '5 seconds' THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_prepared_xacts p WHERE p.database = current_database()
+  ) THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_stat_activity a
+    WHERE a.datname = current_database()
+      AND a.pid <> pg_backend_pid()
+      AND a.xact_start IS NOT NULL
+      AND a.xact_start < v_tx_start
+  ) THEN
+    RAISE EXCEPTION 'precondition_cutover_not_enforced' USING ERRCODE = 'PC002';
+  END IF;
+
   UPDATE public.agents
   SET session_write_guard = 'enforced'
   WHERE id = p_agent_id AND company_id = p_company_id;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'precondition_agent_state' USING ERRCODE = 'PC002';
   END IF;
-  INSERT INTO public.agent_session_fence_cutovers
-    (company_id, agent_id, state, cutover_marker, enforced_at, schema_version,
-     policy_version, writer_inventory_digest, queue_policy_digest, enforced_by)
-  VALUES
-    (p_company_id, p_agent_id, 'enforced', clock_timestamp(), clock_timestamp(), 'v1',
-     p_policy_version, p_writer_inventory_digest, p_queue_policy_digest, p_enforced_by)
-  ON CONFLICT (company_id, agent_id) DO UPDATE
+  UPDATE public.agent_session_fence_cutovers
   SET state = 'enforced',
-      enforced_at = COALESCE(public.agent_session_fence_cutovers.enforced_at, excluded.enforced_at),
-      schema_version = excluded.schema_version,
-      policy_version = excluded.policy_version,
-      writer_inventory_digest = excluded.writer_inventory_digest,
-      queue_policy_digest = excluded.queue_policy_digest,
-      enforced_by = excluded.enforced_by,
-      updated_at = clock_timestamp();
+      enforced_at = COALESCE(agent_session_fence_cutovers.enforced_at, clock_timestamp()),
+      schema_version = 'v1',
+      policy_version = p_policy_version,
+      writer_inventory_digest = p_writer_inventory_digest,
+      queue_policy_digest = p_queue_policy_digest,
+      enforced_by = p_enforced_by,
+      updated_at = clock_timestamp()
+  WHERE company_id = p_company_id AND agent_id = p_agent_id;
 
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_task_sessions FROM paperclip_app';
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_runtime_state FROM paperclip_app';
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.heartbeat_runs FROM paperclip_app';
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_wakeup_requests FROM paperclip_app';
-  EXECUTE 'REVOKE TRUNCATE ON public.agent_task_sessions, public.agent_runtime_state, public.heartbeat_runs, public.agent_wakeup_requests FROM PUBLIC, paperclip_fenced';
-  EXECUTE 'GRANT SELECT ON public.agent_task_sessions, public.agent_runtime_state, public.heartbeat_runs, public.agent_wakeup_requests TO paperclip_app';
-  EXECUTE 'GRANT UPDATE (updated_at, total_input_tokens, total_output_tokens, total_cached_input_tokens, total_cost_cents, last_run_status, last_run_id) ON public.agent_runtime_state TO paperclip_app';
-  EXECUTE 'REVOKE UPDATE ON public.agents FROM paperclip_app';
-  FOR r IN
-    SELECT column_name
-    FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'agents'
-      AND column_name NOT IN ('session_write_guard', 'session_reset_epoch')
+  REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_session_fence_cutovers FROM PUBLIC, paperclip_app, paperclip_fenced;
+  REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_session_reset_requests FROM PUBLIC, paperclip_app;
+  REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_session_reset_request_tombstones FROM PUBLIC, paperclip_app;
+  EXECUTE 'REVOKE TRUNCATE ON public.agent_task_sessions, public.agent_runtime_state, public.heartbeat_runs, public.agent_wakeup_requests FROM PUBLIC, paperclip_app, paperclip_fenced';
+  FOR v_role IN
+    SELECT rolname FROM pg_roles
+    WHERE rolname <> 'paperclip_fence_owner' AND NOT rolsuper
+      AND rolname <> 'paperclip_app' AND rolname <> 'paperclip_fenced'
   LOOP
-    EXECUTE format('GRANT UPDATE (%I) ON public.agents TO paperclip_app', r.column_name);
-  END LOOP;
-  FOR p IN SELECT * FROM paperclip_fence.queue_transition_policy LOOP
-    FOR r IN SELECT unnest(p.benign_columns) AS column_name LOOP
-      EXECUTE format('GRANT UPDATE (%I) ON public.%I TO paperclip_app', r.column_name, p.table_name);
-    END LOOP;
+    IF has_table_privilege(v_role, 'public.agent_task_sessions', 'TRUNCATE')
+       OR has_table_privilege(v_role, 'public.agent_runtime_state', 'TRUNCATE')
+       OR has_table_privilege(v_role, 'public.heartbeat_runs', 'TRUNCATE')
+       OR has_table_privilege(v_role, 'public.agent_wakeup_requests', 'TRUNCATE') THEN
+      EXECUTE format('REVOKE TRUNCATE ON public.agent_task_sessions, public.agent_runtime_state, public.heartbeat_runs, public.agent_wakeup_requests FROM %I', v_role);
+    END IF;
   END LOOP;
 END $$;
 --> statement-breakpoint
@@ -661,6 +1213,12 @@ ALTER TABLE public.heartbeat_runs OWNER TO paperclip_fence_owner;
 --> statement-breakpoint
 ALTER TABLE public.agent_wakeup_requests OWNER TO paperclip_fence_owner;
 --> statement-breakpoint
+ALTER TABLE public.agent_session_fence_cutovers OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER TABLE public.agent_session_reset_requests OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER TABLE public.agent_session_reset_request_tombstones OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.issue_capability(uuid, uuid) OWNER TO paperclip_fence_owner;
 --> statement-breakpoint
 ALTER FUNCTION paperclip_fence.capability_is_valid(uuid, uuid) OWNER TO paperclip_fence_owner;
@@ -676,6 +1234,20 @@ ALTER FUNCTION paperclip_fence.assert_fence_integrity(uuid, uuid) OWNER TO paper
 ALTER FUNCTION paperclip_fence.result_is_expired(timestamptz, timestamptz) OWNER TO paperclip_fence_owner;
 --> statement-breakpoint
 ALTER FUNCTION paperclip_fence.expire_session_reset_results(timestamptz) OWNER TO paperclip_fence_owner;
+ALTER FUNCTION paperclip_fence.queue_policy_digest() OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.protected_fk_digest() OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.assert_fence_catalog_integrity() OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.begin_cutover(uuid, uuid, text, text, text, text) OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.sample_cutover_drain(uuid, uuid, uuid[], timestamptz) OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.record_cutover_negative_check(uuid, uuid, text) OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
+ALTER TABLE paperclip_fence.schema_pins OWNER TO paperclip_fence_owner;
+--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.enforce_cutover(uuid, uuid, text, text, text, text) OWNER TO paperclip_fence_owner;
 --> statement-breakpoint
 ALTER FUNCTION public.finalize_run_status(uuid, uuid, uuid, text, text) OWNER TO paperclip_fence_owner;
@@ -698,6 +1270,9 @@ GRANT EXECUTE ON FUNCTION paperclip_fence.assert_fence_integrity(uuid, uuid) TO 
 --> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.expire_session_reset_results(timestamptz) TO paperclip_fenced;
 GRANT EXECUTE ON FUNCTION paperclip_fence.enforce_cutover(uuid, uuid, text, text, text, text) TO paperclip_fenced;
+GRANT EXECUTE ON FUNCTION paperclip_fence.begin_cutover(uuid, uuid, text, text, text, text) TO paperclip_fenced;
+GRANT EXECUTE ON FUNCTION paperclip_fence.sample_cutover_drain(uuid, uuid, uuid[], timestamptz) TO paperclip_fenced;
+GRANT EXECUTE ON FUNCTION paperclip_fence.record_cutover_negative_check(uuid, uuid, text) TO paperclip_fenced;
 --> statement-breakpoint
 REVOKE ALL ON FUNCTION paperclip_fence.issue_capability(uuid, uuid) FROM PUBLIC;
 --> statement-breakpoint
@@ -712,6 +1287,20 @@ REVOKE ALL ON FUNCTION paperclip_fence.assert_agent_session_fence() FROM PUBLIC;
 REVOKE ALL ON FUNCTION paperclip_fence.reject_protected_truncate() FROM PUBLIC;
 --> statement-breakpoint
 REVOKE ALL ON FUNCTION paperclip_fence.expire_session_reset_results(timestamptz) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION paperclip_fence.queue_policy_digest() FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION paperclip_fence.protected_fk_digest() FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION paperclip_fence.assert_fence_catalog_integrity() FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION paperclip_fence.begin_cutover(uuid, uuid, text, text, text, text) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION paperclip_fence.sample_cutover_drain(uuid, uuid, uuid[], timestamptz) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION paperclip_fence.record_cutover_negative_check(uuid, uuid, text) FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION paperclip_fence.enforce_cutover(uuid, uuid, text, text, text, text) FROM PUBLIC;
 --> statement-breakpoint
 GRANT EXECUTE ON FUNCTION public.finalize_run_status(uuid, uuid, uuid, text, text) TO paperclip_app, paperclip_fenced;
 --> statement-breakpoint
@@ -728,7 +1317,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_runtime_state TO 
 GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON public.heartbeat_runs TO paperclip_fence_owner;
 --> statement-breakpoint
 GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON public.agent_wakeup_requests TO paperclip_fence_owner;
-GRANT SELECT ON public.agents, public.agent_session_fence_cutovers,
+GRANT SELECT ON public.companies, public.agents, public.issues,
+  public.agent_session_fence_cutovers,
   public.agent_session_reset_requests, public.agent_session_reset_request_tombstones,
   public.application_instances, public.activity_log TO paperclip_fence_owner;
 --> statement-breakpoint
@@ -759,4 +1349,75 @@ GRANT UPDATE (id) ON public.issues TO paperclip_fenced;
 --> statement-breakpoint
 REVOKE TRUNCATE ON public.agent_task_sessions, public.agent_runtime_state,
   public.heartbeat_runs, public.agent_wakeup_requests FROM PUBLIC, paperclip_fenced;
+--> statement-breakpoint
+REVOKE TRUNCATE ON public.agent_task_sessions, public.agent_runtime_state,
+  public.heartbeat_runs, public.agent_wakeup_requests FROM paperclip_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_task_sessions TO paperclip_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_runtime_state TO paperclip_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.heartbeat_runs TO paperclip_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_wakeup_requests TO paperclip_app;
+--> statement-breakpoint
+REVOKE ALL ON public.agent_session_fence_cutovers, public.agent_session_reset_requests,
+  public.agent_session_reset_request_tombstones FROM PUBLIC, paperclip_app;
+--> statement-breakpoint
+REVOKE UPDATE ON public.agents FROM paperclip_app;
+--> statement-breakpoint
+DO $$
+DECLARE
+  v_col text;
+BEGIN
+  FOR v_col IN
+    SELECT column_name::text AS column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'agents'
+      AND column_name NOT IN ('session_write_guard', 'session_reset_epoch')
+  LOOP
+    EXECUTE format('GRANT UPDATE (%I) ON public.agents TO paperclip_app', v_col);
+  END LOOP;
+END $$;
+--> statement-breakpoint
+REVOKE ALL ON paperclip_fence.schema_pins FROM PUBLIC, paperclip_app, paperclip_fenced;
+--> statement-breakpoint
+INSERT INTO paperclip_fence.schema_pins (key, value)
+VALUES
+  ('policy_version', 'v1'),
+  ('writer_inventory_digest', 's1-writer-inventory-v1'),
+  ('queue_policy_digest', paperclip_fence.queue_policy_digest()),
+  ('protected_fk_digest', paperclip_fence.protected_fk_digest())
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+--> statement-breakpoint
+DO $$
+DECLARE
+  v_fn text;
+  v_oid oid;
+BEGIN
+  FOREACH v_fn IN ARRAY ARRAY[
+    'paperclip_fence.issue_capability(uuid,uuid)',
+    'paperclip_fence.capability_is_valid(uuid,uuid)',
+    'paperclip_fence.queue_transition_is_safe(text,jsonb,jsonb)',
+    'paperclip_fence.assert_agent_session_fence()',
+    'paperclip_fence.reject_protected_truncate()',
+    'paperclip_fence.assert_fence_catalog_integrity()',
+    'paperclip_fence.assert_fence_integrity(uuid,uuid)',
+    'paperclip_fence.queue_policy_digest()',
+    'paperclip_fence.protected_fk_digest()',
+    'paperclip_fence.result_is_expired(timestamptz,timestamptz)',
+    'paperclip_fence.expire_session_reset_results(timestamptz)',
+    'paperclip_fence.begin_cutover(uuid,uuid,text,text,text,text)',
+    'paperclip_fence.sample_cutover_drain(uuid,uuid,uuid[],timestamptz)',
+    'paperclip_fence.enforce_cutover(uuid,uuid,text,text,text,text)',
+    'paperclip_fence.record_cutover_negative_check(uuid,uuid,text)',
+    'public.finalize_run_status(uuid,uuid,uuid,text,text)',
+    'public.finalize_wakeup_request(uuid,uuid,uuid,text,text)'
+  ] LOOP
+    v_oid := to_regprocedure(v_fn);
+    INSERT INTO paperclip_fence.schema_pins (key, value)
+    VALUES ('fn:' || v_fn, md5(pg_get_functiondef(v_oid)))
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+  END LOOP;
+END $$;
 --> statement-breakpoint
