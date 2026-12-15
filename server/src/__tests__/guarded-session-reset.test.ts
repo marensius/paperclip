@@ -839,21 +839,30 @@ describePostgres("guarded S1 batch session reset", () => {
       probe_version: string;
       passed: boolean;
       proof_digest: string;
+      proof_detail: string;
+      recorded_at: Date | string;
     }>(sql`
-      select probe_key, probe_version, passed, proof_digest
+      select probe_key, probe_version, passed, proof_digest, proof_detail, recorded_at
       from paperclip_fence.cutover_probe_results
       where company_id = ${fixture.companyId}::uuid
         and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
       order by probe_key
     `);
     expect(probeRows.map((row) => `${row.probe_key}:${row.probe_version}:${row.passed}`)).toEqual([
-      "fk_denial:v1:true",
-      "old_writer_denial:v1:true",
-      "pool_pinning:v1:true",
-      "privilege_denial:v1:true",
-      "transition_denial:v1:true",
+      "finalizer_invalid:v2:true",
+      "finalizer_valid:v2:true",
+      "fk_referential_action:v2:true",
+      "old_writer_queue:v2:true",
+      "old_writer_runtime:v2:true",
+      "old_writer_sessions:v2:true",
+      "pool_pinning:v2:true",
+      "positive_rollback:v2:true",
+      "privilege_denial:v2:true",
+      "privilege_escalation:v2:true",
+      "trigger_transition_matrix:v2:true",
     ]);
     expect(probeRows.every((row) => /^[0-9a-f]{64}$/.test(row.proof_digest))).toBe(true);
+    expect(probeRows.every((row) => row.proof_detail.length > 0)).toBe(true);
     const [cutover] = await adminDb.select().from(agentSessionFenceCutovers)
       .where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
     expect(cutover.lastNegativeCheckResult).toBe("pass");
@@ -888,13 +897,69 @@ describePostgres("guarded S1 batch session reset", () => {
       .where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
     await adminDb.execute(sql`
       insert into paperclip_fence.cutover_probe_results
-        (company_id, agent_id, probe_key, probe_version, passed, proof_digest, recorded_at)
+        (company_id, agent_id, probe_key, probe_version, passed, proof_digest, proof_detail, recorded_at)
       select ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
-        probe_key, probe_version, true, repeat('0', 64), ${currentCutover.lastNegativeCheckAt!.toISOString()}::timestamptz
+        probe_key, probe_version, true, repeat('0', 64), 'incomplete', ${currentCutover.lastNegativeCheckAt!.toISOString()}::timestamptz
       from paperclip_fence.cutover_probe_policy
       where probe_key <> 'pool_pinning'
     `);
     await resetAndExpectFailure(inputForFixture(fixture), 409, "precondition_cutover_not_enforced");
+
+    await adminDb.execute(sql`
+      delete from paperclip_fence.cutover_probe_results
+      where company_id = ${fixture.companyId}::uuid
+        and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
+    `);
+    for (const row of probeRows) {
+      await adminDb.execute(sql`
+        insert into paperclip_fence.cutover_probe_results
+          (company_id, agent_id, probe_key, probe_version, passed, proof_digest, proof_detail, recorded_at)
+        values (
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${row.probe_key}, ${row.probe_version}, ${row.passed}, ${row.proof_digest},
+          ${row.proof_detail}, ${row.recorded_at}::timestamptz
+        )
+      `);
+      await adminDb.execute(sql`
+        update paperclip_fence.cutover_probe_results
+        set passed = false
+        where company_id = ${fixture.companyId}::uuid
+          and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
+          and probe_key = ${row.probe_key}
+      `);
+      await resetAndExpectFailure(inputForFixture(fixture), 409, "precondition_cutover_not_enforced");
+      await adminDb.execute(sql`
+        delete from paperclip_fence.cutover_probe_results
+        where company_id = ${fixture.companyId}::uuid
+          and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
+          and probe_key = ${row.probe_key}
+      `);
+      await resetAndExpectFailure(inputForFixture(fixture), 409, "precondition_cutover_not_enforced");
+      await adminDb.execute(sql`
+        insert into paperclip_fence.cutover_probe_results
+          (company_id, agent_id, probe_key, probe_version, passed, proof_digest, proof_detail, recorded_at)
+        values (
+          ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          ${row.probe_key}, ${row.probe_version}, ${row.passed}, ${row.proof_digest},
+          ${row.proof_detail}, ${row.recorded_at}::timestamptz
+        )
+      `);
+    }
+    await adminDb.execute(sql`
+      update paperclip_fence.cutover_probe_results
+      set proof_digest = repeat('0', 64)
+      where company_id = ${fixture.companyId}::uuid
+        and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
+        and probe_key = 'positive_rollback'
+    `);
+    await resetAndExpectFailure(inputForFixture(fixture), 409, "precondition_cutover_not_enforced");
+    await adminDb.execute(sql`
+      update paperclip_fence.cutover_probe_results
+      set proof_digest = ${probeRows.find((row) => row.probe_key === "positive_rollback")!.proof_digest}
+      where company_id = ${fixture.companyId}::uuid
+        and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
+        and probe_key = 'positive_rollback'
+    `);
   });
 
   it("C4 real record path fails closed without a pinned capability and leaves no probe side effects", async () => {
@@ -920,13 +985,13 @@ describePostgres("guarded S1 batch session reset", () => {
     })).rejects.toMatchObject({ cause: { code: "PC001" } });
 
     await recordNegativeCheck(fixture.companyId);
-    const probeRows = await adminDb.execute<{ passed: boolean }>(sql`
-      select passed from paperclip_fence.cutover_probe_results
+    const probeRows = await adminDb.execute<{ passed: boolean; probe_key?: string; proof_detail?: string }>(sql`
+      select passed, probe_key, proof_detail from paperclip_fence.cutover_probe_results
       where company_id = ${fixture.companyId}::uuid
         and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
     `);
-    expect(probeRows).toHaveLength(5);
-    expect(probeRows.every((row) => row.passed === true)).toBe(true);
+    expect(probeRows).toHaveLength(11);
+    expect(probeRows.filter((row) => !row.passed).map((row) => `${row.probe_key}:${row.proof_detail}`)).toEqual([]);
     expect(await adminDb.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, fixture.companyId),
       eq(heartbeatRuns.agentId, GUARDED_SESSION_RESET_AGENT_ID),
@@ -937,6 +1002,30 @@ describePostgres("guarded S1 batch session reset", () => {
     const [runtime] = await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, GUARDED_SESSION_RESET_AGENT_ID));
     expect(runtime.sessionId).toBe(fixture.runtimeSessionId);
     expect(runtime.lastError).toBe("raw error must not be read");
+  });
+
+  it("C4 record path records fail and leaves S1 uncallable when a required probe fails", async () => {
+    await adminDb.execute(sql`
+      update issues set status = 'in_progress'
+      where company_id = ${fixture.companyId}::uuid
+    `);
+    await recordNegativeCheck(fixture.companyId);
+    const probeRows = await adminDb.execute<{ probe_key: string; passed: boolean }>(sql`
+      select probe_key, passed from paperclip_fence.cutover_probe_results
+      where company_id = ${fixture.companyId}::uuid
+        and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
+      order by probe_key
+    `);
+    expect(probeRows).toHaveLength(11);
+    expect(probeRows.filter((row) => !row.passed).map((row) => row.probe_key))
+      .toEqual(["fk_referential_action"]);
+    const [cutover] = await adminDb.select().from(agentSessionFenceCutovers)
+      .where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(cutover.lastNegativeCheckResult).toBe("fail");
+    await resetAndExpectFailure(inputForFixture(fixture), 409, "precondition_cutover_not_enforced");
+    const sessions = await adminDb.select().from(agentTaskSessions)
+      .where(eq(agentTaskSessions.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(sessions).toHaveLength(10);
   });
 
   it("rejects S1 with zero mutation on trigger, policy, schema, function, and ACL tamper", async () => {
