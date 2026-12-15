@@ -64,6 +64,7 @@ import {
   isUuidLike,
   normalizeIssueIdentifier,
   resetAgentSessionSchema,
+  resetAgentSessionsBatchSchema,
   testAdapterEnvironmentSchema,
   type AgentDesiredSkillEntry,
   type AgentSkillAssignmentMode,
@@ -122,6 +123,7 @@ import {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { createGuardedSessionResetService } from "../services/heartbeat/guarded-session-reset.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -539,6 +541,13 @@ export function agentRoutes(
        */
       completeCredential?: SetupTokenSecretWriter;
     };
+    /**
+     * A database client bound to the dedicated paperclip_fenced login. When
+     * absent, the guarded batch reset route remains closed. Tests inject a
+     * client; production must configure PAPERCLIP_FENCED_DATABASE_URL or pass
+     * this option from the server bootstrap.
+     */
+    guardedSessionResetFencedDb?: Db;
   } = {},
 ) {
   // Legacy hardcoded maps — used as fallback when adapter module does not
@@ -769,6 +778,9 @@ export function agentRoutes(
   options.onSetupTokenLoginService?.(setupTokenLoginService);
 
   const runRedactions = createRunSecretRedactionRegistry(db);
+  const guardedSessionReset = createGuardedSessionResetService(db, {
+    fencedDb: options.guardedSessionResetFencedDb,
+  });
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
   });
@@ -4294,6 +4306,28 @@ export function agentRoutes(
     });
 
     res.json(state);
+  });
+
+  // Board-only guarded batch reset. The current single-key reset route above is
+  // intentionally left as a zero-call stop for the batch scope. This route is
+  // bound to one approved agent and exactly ten task keys, and runs entirely on
+  // the fenced participant pool under a database-enforced capability.
+  router.post("/agents/:id/runtime-state/reset-sessions", validate(resetAgentSessionsBatchSchema), async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    if (!agent) return;
+    await assertBoardCanManageAgentsForCompany(req, agent.companyId);
+
+    const result = await guardedSessionReset.resetSessions({
+      agentId: id,
+      companyId: agent.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      request: req.body,
+    });
+
+    res.json(result);
   });
 
   // Fingerprint the whole validated hire request so a retried POST inside the

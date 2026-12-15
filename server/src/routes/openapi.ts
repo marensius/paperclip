@@ -65,6 +65,7 @@ import {
   writeStatusCardSummarySchema,
   wakeAgentSchema,
   resetAgentSessionSchema,
+  resetAgentSessionsBatchSchema,
   agentSkillSyncSchema,
   testAdapterEnvironmentSchema,
   // Issue
@@ -1390,6 +1391,7 @@ const browserUseOperations = [
 
 const BOARD_ONLY_OPERATIONS = new Set([
   "POST /api/issues/{id}/interactions/{interactionId}/dismiss",
+  "POST /api/agents/{id}/runtime-state/reset-sessions",
   "POST /api/issues/{id}/retry",
   "GET /api/companies/{companyId}/prompt-injection-prevention",
   "PUT /api/companies/{companyId}/prompt-injection-prevention",
@@ -3941,6 +3943,18 @@ registry.registerPath({
     body: jsonBody(resetAgentSessionSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agents/{id}/runtime-state/reset-sessions",
+  tags: ["agents"],
+  summary: "Guarded batch reset of the approved ten task sessions",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(resetAgentSessionsBatchSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 409: r.conflict, 503: r.serverError },
 });
 
 registry.registerPath({

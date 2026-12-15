@@ -10,6 +10,7 @@ import {
   jsonb,
   index,
   unique,
+  bigint,
 } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { environments } from "./environments.js";
@@ -45,6 +46,11 @@ export const agents = pgTable(
     errorReason: text("error_reason"),
     permissions: jsonb("permissions").$type<Record<string, unknown>>().notNull().default({}),
     lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true }),
+    sessionResetEpoch: bigint("session_reset_epoch", { mode: "number" }).notNull().default(0),
+    sessionWriteGuard: text("session_write_guard")
+      .$type<"observe" | "enforced">()
+      .notNull()
+      .default("observe"),
     metadata: jsonb("metadata").$type<Record<string, unknown>>(),
     createdByUserId: text("created_by_user_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

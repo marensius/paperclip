@@ -366,6 +366,7 @@ export {
   agentMineInboxQuerySchema,
   wakeAgentSchema,
   resetAgentSessionSchema,
+  resetAgentSessionsBatchSchema,
   testAdapterEnvironmentSchema,
   agentPermissionsSchema,
   updateAgentPermissionsSchema,
@@ -384,6 +385,7 @@ export {
   type AgentMineInboxQuery,
   type WakeAgent,
   type ResetAgentSession,
+  type ResetAgentSessionsBatch,
   type TestAdapterEnvironment,
   type UpdateAgentPermissions,
 } from "./agent.js";
