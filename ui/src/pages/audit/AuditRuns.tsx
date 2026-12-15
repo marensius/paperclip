@@ -6,8 +6,10 @@ import { agentsApi } from "@/api/agents";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { routinesApi } from "@/api/routines";
 import { EmptyState } from "@/components/EmptyState";
+import { QueryErrorState, useQueryView, type QueryViewState } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
+import { formatRunDuration, invocationSourceLabel, readableSource, runInvocationSource } from "@/lib/heartbeat-runs";
 import {
   Select,
   SelectContent,
@@ -17,7 +19,8 @@ import {
 } from "@/components/ui/select";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useSearchParams } from "@/lib/router";
-import { relativeTime } from "@/lib/utils";
+import { issueUrl, relativeTime } from "@/lib/utils";
+import { AgentScopedRuns } from "./AgentScopedRuns";
 
 const ALL = "__all";
 const RUN_LIMIT = 200;
@@ -28,36 +31,20 @@ function runSummary(run: HeartbeatRun) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function runDuration(run: HeartbeatRun) {
-  const start = run.startedAt ? new Date(run.startedAt).getTime() : null;
-  const end = run.finishedAt ? new Date(run.finishedAt).getTime() : null;
-  if (start == null || end == null || !Number.isFinite(start) || !Number.isFinite(end)) return null;
-  const seconds = Math.max(0, Math.round((end - start) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}m ${seconds % 60}s`;
-}
-
-function readableSource(source: string) {
-  return source.replaceAll("_", " ");
-}
-
 function routineRunTitle(run: RoutineRunSummary) {
   return run.linkedIssue?.title ?? run.trigger?.label ?? "Routine run";
 }
 
 function RoutineScopedRuns({
   runs,
-  isLoading,
-  error,
-  onRetry,
+  view,
 }: {
   runs: RoutineRunSummary[];
-  isLoading: boolean;
-  error: Error | null;
-  onRetry: () => void;
+  view: QueryViewState<RoutineRunSummary[]>;
 }) {
-  if (isLoading) {
+  // A loaded list stays on screen through a failed refetch; an outage before
+  // the first load reads as loading, and only a real failure shows copy.
+  if (view.kind === "loading" || view.kind === "reconnecting") {
     return (
       <div className="border-y border-border py-14 text-center text-sm text-muted-foreground">
         Loading routine runs…
@@ -65,12 +52,14 @@ function RoutineScopedRuns({
     );
   }
 
-  if (error) {
+  if (view.kind === "error") {
     return (
-      <div className="flex flex-col items-center gap-3 border-y border-border py-14 text-center">
-        <p className="text-sm text-muted-foreground">{error.message}</p>
-        <Button variant="outline" size="sm" onClick={onRetry}>Try again</Button>
-      </div>
+      <QueryErrorState
+        error={view.error}
+        action="load routine runs"
+        onRetry={view.retry}
+        retrying={view.isFetching}
+      />
     );
   }
 
@@ -111,7 +100,7 @@ function RoutineScopedRuns({
           return (
             <li key={run.id}>
               {run.linkedIssue ? (
-                <Link to={`/issues/${run.linkedIssue.identifier ?? run.linkedIssue.id}`} className={rowClassName}>
+                <Link to={issueUrl(run.linkedIssue)} className={rowClassName}>
                   {content}
                 </Link>
               ) : (
@@ -126,14 +115,25 @@ function RoutineScopedRuns({
   );
 }
 
-export function AuditRuns({ companyId, routineId }: { companyId: string; routineId?: string }) {
+export function AuditRuns({
+  companyId,
+  routineId,
+  lockedAgentId,
+  hideHeader = false,
+}: {
+  companyId: string;
+  routineId?: string;
+  /** Pin the list to one agent and hide the agent filter (the agent page's Runs). */
+  lockedAgentId?: string;
+  hideHeader?: boolean;
+}) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const agentId = searchParams.get("agentId") ?? ALL;
+  const agentId = lockedAgentId ?? searchParams.get("agentId") ?? ALL;
   const status = searchParams.get("runStatus") ?? ALL;
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
-    enabled: !routineId,
+    enabled: !routineId && !lockedAgentId,
   });
   const runs = useQuery({
     queryKey: queryKeys.audit.runs(companyId, agentId === ALL ? null : agentId),
@@ -150,6 +150,8 @@ export function AuditRuns({ companyId, routineId }: { companyId: string; routine
     enabled: Boolean(routineId),
     refetchInterval: 15_000,
   });
+  const runsView = useQueryView(runs);
+  const routineRunsView = useQueryView(routineRuns);
   const agentById = useMemo(
     () => new Map((agents.data ?? []).map((agent) => [agent.id, agent])),
     [agents.data],
@@ -191,25 +193,25 @@ export function AuditRuns({ companyId, routineId }: { companyId: string; routine
     return (
       <RoutineScopedRuns
         runs={routineRuns.data ?? []}
-        isLoading={routineRuns.isLoading}
-        error={routineRuns.error instanceof Error ? routineRuns.error : null}
-        onRetry={() => void routineRuns.refetch()}
+        view={routineRunsView}
       />
     );
   }
 
   return (
     <div className="space-y-4">
-      <div>
-        <h2 className="text-lg font-semibold text-foreground">Runs</h2>
-        <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-          Recent agent executions across the organization. Open a run to inspect its transcript,
-          output, and task context.
-        </p>
-      </div>
+      {hideHeader ? null : (
+        <div>
+          <h2 className="text-lg font-semibold text-foreground">Runs</h2>
+          <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
+            Recent agent executions across the organization. Open a run to inspect its transcript,
+            output, and task context.
+          </p>
+        </div>
+      )}
 
-      <div className="flex flex-wrap items-end gap-3 border-y border-border py-3">
-        <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
+      <div data-canonical-toolbar="audit-runs" role="toolbar" aria-label="Audit filters" className="flex flex-wrap items-end gap-3 border-y border-border py-3">
+        {lockedAgentId ? null : <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
           <span>Agent</span>
           <Select value={agentId} onValueChange={(value) => updateFilter("agentId", value)}>
             <SelectTrigger className="w-48">
@@ -224,7 +226,7 @@ export function AuditRuns({ companyId, routineId }: { companyId: string; routine
               ))}
             </SelectContent>
           </Select>
-        </label>
+        </label>}
         <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
           <span>Status</span>
           <Select value={status} onValueChange={(value) => updateFilter("runStatus", value)}>
@@ -241,37 +243,38 @@ export function AuditRuns({ companyId, routineId }: { companyId: string; routine
             </SelectContent>
           </Select>
         </label>
-        {agentId !== ALL || status !== ALL ? (
+        {(!lockedAgentId && agentId !== ALL) || status !== ALL ? (
           <Button variant="ghost" size="sm" onClick={clearFilters}>
             Clear filters
           </Button>
         ) : null}
       </div>
 
-      {runs.isLoading ? (
+      {runsView.kind === "loading" || runsView.kind === "reconnecting" ? (
         <div className="border-y border-border py-14 text-center text-sm text-muted-foreground">
           Loading runs…
         </div>
-      ) : runs.error ? (
-        <div className="flex flex-col items-center gap-3 border-y border-border py-14 text-center">
-          <p className="text-sm text-muted-foreground">
-            {runs.error instanceof Error ? runs.error.message : "Failed to load runs."}
-          </p>
-          <Button variant="outline" size="sm" onClick={() => runs.refetch()}>
-            Try again
-          </Button>
-        </div>
+      ) : runsView.kind === "error" ? (
+        <QueryErrorState
+          error={runsView.error}
+          action="load runs"
+          onRetry={runsView.retry}
+          retrying={runsView.isFetching}
+        />
       ) : visibleRuns.length === 0 ? (
         <EmptyState
           icon={agentId !== ALL || status !== ALL ? CircleDotDashed : Activity}
           message={agentId !== ALL || status !== ALL ? "No runs match these filters." : "No runs yet."}
         />
+      ) : lockedAgentId ? (
+        <AgentScopedRuns companyId={companyId} runs={visibleRuns} />
       ) : (
         <ul className="divide-y divide-border border-y border-border" aria-label="Recent runs">
           {visibleRuns.map((run) => {
             const agent = agentById.get(run.agentId);
             const summary = runSummary(run);
-            const duration = runDuration(run);
+            const sourceLabel = invocationSourceLabel(runInvocationSource(run));
+            const duration = formatRunDuration(run);
             return (
               <li key={run.id}>
                 <Link
@@ -289,11 +292,11 @@ export function AuditRuns({ companyId, routineId }: { companyId: string; routine
                       <StatusBadge status={run.status} />
                     </div>
                     <p className="mt-1 truncate text-sm text-muted-foreground">
-                      {summary ?? `${readableSource(run.invocationSource)} run`}
+                      {summary ?? `${sourceLabel} run`}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground sm:justify-end">
-                    <span className="capitalize">{readableSource(run.invocationSource)}</span>
+                    <span>{sourceLabel}</span>
                     {duration ? <span>{duration}</span> : null}
                     <time dateTime={new Date(run.createdAt).toISOString()}>
                       {relativeTime(run.createdAt)}

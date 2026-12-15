@@ -3,6 +3,7 @@ import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import { authRoutes } from "../routes/auth.js";
+import { authUsers } from "@paperclipai/db";
 
 function createSelectChain(rows: unknown[]) {
   return {
@@ -95,7 +96,69 @@ describe("auth routes", () => {
       user: baseUser,
       sentryDsn: null,
       sentryEnvironment: null,
+      browserTracing: null,
+      browserAnalytics: null,
+      onboardingVariant: "baseline",
     });
+  });
+
+  it("returns the authenticated actor's user id verbatim, the id browser analytics identifies with", async () => {
+    const actorId = "paperclip-id:uf2X8Ha4H9hNdAMnc1rOy91VIRos5pch";
+    const actor = { type: "board", userId: actorId, source: "cloud_tenant" } as Express.Request["actor"];
+    const res = await request(createApp(actor, { ...baseUser, id: actorId })).get("/api/auth/get-session");
+    expect(res.status).toBe(200);
+    // ProductAnalyticsGate calls identify(session.userId); server events use the actor id as distinct_id.
+    expect(res.body.session.userId).toBe(actorId);
+  });
+
+  it("sends browserAnalytics only on Cloud with a PostHog token and the browser switch", async () => {
+    const actor = { type: "board", userId: "user-1", source: "session" } as Express.Request["actor"];
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
+    vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "stack-1");
+    vi.stubEnv("PAPERCLIP_POSTHOG_PROJECT_TOKEN", "phc_test");
+    vi.stubEnv("PAPERCLIP_POSTHOG_BROWSER_ENABLED", undefined);
+    vi.stubEnv("PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED", undefined);
+
+    const off = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
+    expect(off.status).toBe(200);
+    expect(off.body.browserAnalytics).toBeNull();
+
+    vi.stubEnv("PAPERCLIP_POSTHOG_BROWSER_ENABLED", "1");
+    vi.stubEnv("PAPERCLIP_POSTHOG_ENVIRONMENT", "staging");
+    const on = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
+    expect(on.status).toBe(200);
+    expect(on.body.browserAnalytics).toEqual({
+      token: "phc_test",
+      apiHost: "/_ph",
+      uiHost: "https://us.posthog.com",
+      environment: "staging",
+      stackId: "stack-1",
+      replayEnabled: true,
+      replayWorkContentEnabled: false,
+      consentRequired: false,
+      cloudTrialInferenceEnabled: false,
+      onboardingVariant: "baseline",
+    });
+
+    vi.stubEnv("PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED", "1");
+    const workContentOn = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
+    expect(workContentOn.status).toBe(200);
+    expect(workContentOn.body.browserAnalytics.replayWorkContentEnabled).toBe(true);
+
+    vi.stubEnv("PAPERCLIP_POSTHOG_COUNTRY_HEADER", "cf-ipcountry");
+    const eu = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "FR");
+    expect(eu.body.browserAnalytics.consentRequired).toBe(false);
+    const us = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "US");
+    expect(us.body.browserAnalytics.consentRequired).toBe(false);
+  });
+
+  it("preserves the session when optional navigation bootstrap cannot load", async () => {
+    const app = createApp({ type: "board", userId: "user-1", source: "session", companyIds: [] }, baseUser);
+    // This profile-only database cannot execute the bootstrap's company join.
+    const response = await request(app).get("/api/auth/get-session");
+    expect(response.status).toBe(200);
+    expect(response.body.user.id).toBe("user-1");
+    expect(response.body.boardBootstrap).toBeUndefined();
   });
 
   it("sends sentryDsn for a board actor when SENTRY_DSN is set", async () => {
@@ -225,6 +288,60 @@ describe("auth routes", () => {
     expect(res.status).toBe(401);
     expect(res.body.sentryDsn).toBeUndefined();
     expect(res.body.sentryEnvironment).toBeUndefined();
+  });
+
+  describe("when the pooled database socket breaks during the profile read", () => {
+    // Sentry PAPERCLIP-BACKEND-B5: postgres.js wrote the query to a pooled
+    // socket the peer had already closed, and the driver rejected with EPIPE.
+    function brokenSocketQueryError() {
+      const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+      return new Error('Failed query: select "id", "email", "name", "image" from "user" where "user"."id" = $1', { cause: epipe });
+    }
+
+    function dbFailingProfileReads(failures: unknown[]) {
+      let calls = 0;
+      const db = {
+        select: () => ({
+          from: (table: unknown) => ({
+            where: () => {
+              // get-session also runs optional reads; count only the profile lookup.
+              if (table !== authUsers) return Promise.resolve([]);
+              const failure = failures[calls];
+              calls += 1;
+              return failure === undefined ? Promise.resolve([baseUser]) : Promise.reject(failure);
+            },
+          }),
+        }),
+      } as any;
+      return { db, calls: () => calls };
+    }
+
+    function appFor(db: unknown) {
+      const app = express();
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", userId: "user-1", source: "local_implicit" } as Express.Request["actor"];
+        next();
+      });
+      app.use("/api/auth", authRoutes(db as any));
+      app.use(errorHandler);
+      return app;
+    }
+
+    it.each(["/api/auth/get-session", "/api/auth/profile"])("replays the read-only lookup for %s", async (path) => {
+      const { db, calls } = dbFailingProfileReads([brokenSocketQueryError()]);
+      const res = await request(appFor(db)).get(path);
+      expect(res.status).toBe(200);
+      expect(path.endsWith("profile") ? res.body : res.body.user).toMatchObject({ id: "user-1", email: "jane@example.com" });
+      expect(calls()).toBe(2);
+    });
+
+    it("does not replay a lookup that failed for a non-connection reason", async () => {
+      const denied = Object.assign(new Error("permission denied for table user"), { code: "42501" });
+      const { db, calls } = dbFailingProfileReads([new Error("Failed query", { cause: denied })]);
+      const res = await request(appFor(db)).get("/api/auth/profile");
+      expect(res.status).toBe(500);
+      expect(calls()).toBe(1);
+    });
   });
 
   it("updates the signed-in profile", async () => {

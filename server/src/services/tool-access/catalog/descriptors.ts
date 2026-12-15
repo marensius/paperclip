@@ -1,7 +1,9 @@
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
-import { googleWorkspaceToolTarget } from "@paperclipai/shared";
+import { restConnectorFor } from "../../connectors/rest-registry.js";
+import { googleWorkspaceToolTarget, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { BROWSER_USE_TOOLS } from "@paperclipai/shared";
 import { isMemoryConnectorId } from "@paperclipai/shared";
+import { readMcpAppToolUi, readMcpIcons, type McpAppToolUi, type McpIcon } from "@paperclipai/shared";
 import { toolConnections } from "@paperclipai/db";
 import type { ToolRiskLevel } from "@paperclipai/shared";
 import { GOOGLE_WORKSPACE_CONNECTOR_PROFILES, type GoogleWorkspaceConnectorProfileId } from "@paperclipai/shared";
@@ -16,9 +18,15 @@ function asRecord(value: unknown): Record<string, unknown> {
 export type McpToolDescriptor = {
   name: string;
   title?: string | null;
+  /** Raw upstream title before Paperclip substitutes a local display title; in-memory only. */
+  upstreamTitle?: string | null;
   description?: string | null;
   inputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  /** MCP Apps view declaration from the tool's `_meta.ui`. */
+  ui?: McpAppToolUi | null;
+  /** Sanitized provider icons (SEP-973). Display only: not part of the version hash. */
+  icons?: McpIcon[] | null;
 };
 
 export function normalizeToolDescriptor(tool: unknown): McpToolDescriptor | null {
@@ -32,6 +40,8 @@ export function normalizeToolDescriptor(tool: unknown): McpToolDescriptor | null
       typeof record.description === "string" ? record.description : null,
     inputSchema: asRecord(record.inputSchema ?? record.input_schema),
     annotations: asRecord(record.annotations),
+    ui: readMcpAppToolUi(record._meta),
+    icons: readMcpIcons(record.icons),
   };
 }
 
@@ -66,8 +76,10 @@ const NOTION_READ_TOOLS = new Set([
 
 const NOTION_WRITE_TOOLS = new Set([
   "notion-convert-page-to-skill",
+  "notion-create-attachment",
   "notion-create-comment",
   "notion-create-database",
+  "notion-create-file-upload",
   "notion-create-folder",
   "notion-create-pages",
   "notion-create-view",
@@ -105,7 +117,7 @@ export function classifyRisk(
   tool: McpToolDescriptor,
   sourceTemplateKey?: string | null,
 ): ToolRiskLevel {
-  if (sourceTemplateKey === "google-workspace") {
+  if (isGoogleWorkspaceUnifiedSlug(sourceTemplateKey)) {
     const target = googleWorkspaceToolTarget(tool.name);
     if (!target) return "destructive";
     const risk = classifyRisk({ ...tool, name: target.upstreamName }, target.appSlug);
@@ -291,5 +303,5 @@ export function isGoogleWorkspaceToolAllowed(
 export function shouldQuarantineNewEntries(
   connection: typeof toolConnections.$inferSelect,
 ): boolean {
-  return Boolean(nativeProviderCatalogFor(connection)) || asRecord(connection.config).quarantineNewEntries === true;
+  return Boolean(nativeProviderCatalogFor(connection) || restConnectorFor(connection)) || asRecord(connection.config).quarantineNewEntries === true;
 }

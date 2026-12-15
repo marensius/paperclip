@@ -6,11 +6,13 @@ import {
   type MentionOption,
 } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 
 interface TaskChatRichInputProps {
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
+  imagePreviewHandler?: (src: string) => Promise<string>;
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
   disabled?: boolean;
@@ -21,6 +23,8 @@ interface TaskChatRichInputProps {
   testId?: string;
   attachAriaLabel?: string;
   showImageAttachControls?: boolean;
+  questionAnswer?: boolean;
+  plainText?: boolean;
 }
 
 /** Composer-grade rich text field for takeover answers and revision notes. */
@@ -29,6 +33,7 @@ export function TaskChatRichInput({
   onChange,
   placeholder,
   imageUploadHandler,
+  imagePreviewHandler,
   mentions,
   disabled = false,
   autoFocus = false,
@@ -38,6 +43,8 @@ export function TaskChatRichInput({
   testId = "task-chat-rich-input",
   attachAriaLabel = "Attach image",
   showImageAttachControls = false,
+  questionAnswer = false,
+  plainText = false,
 }: TaskChatRichInputProps) {
   const editorRef = useRef<MarkdownEditorRef>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -87,26 +94,40 @@ export function TaskChatRichInput({
     }
   }
 
+  if (plainText) {
+    return <Textarea aria-labelledby={ariaLabelledBy} data-testid={testId} value={value}
+      autoFocus={autoFocus} disabled={disabled} placeholder={placeholder}
+      onChange={event => onChange(event.target.value)}
+      onKeyDown={event => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          onSubmit?.();
+        }
+      }} />;
+  }
   return (
     <div
       className="rounded-md bg-muted/35 px-3 py-2"
       role="group"
       aria-labelledby={ariaLabelledBy}
       data-testid={testId}
+      data-question-answer={questionAnswer || undefined}
     >
       <MarkdownEditor
         ref={editorRef}
         value={value}
         onChange={onChange}
         placeholder={placeholder}
+        imagePreviewHandler={imagePreviewHandler}
         imageUploadHandler={imageUploadHandler ? uploadImage : undefined}
         mentions={mentions}
         readOnly={disabled}
         onSubmit={onSubmit}
         bordered={false}
+        formattingToolbar={questionAnswer && !disabled}
         contentClassName="max-h-(--sz-28dvh) min-h-(--sz-72px) overflow-y-auto px-0 py-0 text-sm scrollbar-auto-hide"
       />
-      {imageUploadHandler && showImageAttachControls ? (
+      {imageUploadHandler && (questionAnswer || showImageAttachControls) ? (
         <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
           <input
             ref={fileInputRef}
@@ -134,7 +155,7 @@ export function TaskChatRichInput({
             )}
             Attach image
           </Button>
-          <span>or drop/paste an image into the note</span>
+          <span>Paste or drop a screenshot</span>
         </div>
       ) : null}
       {uploadError ? (

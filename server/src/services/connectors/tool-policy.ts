@@ -1,8 +1,10 @@
-import type { ToolRiskLevel } from "@paperclipai/shared";
+import { REST_CONNECTORS } from "./rest-registry.js";
+import { getConnectableAppDefinition, reviewedToolRisk, type ToolRiskLevel } from "@paperclipai/shared";
 import { NATIVE_PROVIDER_CATALOGS } from "../native-provider-catalogs.js";
 import { classifyRailwayToolRisk, isRailwayEndpoint } from "../railway.js";
 import { braintrustRisk } from "./braintrust/risk.js";
 import { enterpretRisk } from "./enterpret/risk.js";
+import { okaraRisk } from "./okara/risk.js";
 
 interface ToolDescriptor {
   name: string;
@@ -25,6 +27,12 @@ interface ReviewedToolPolicy {
 // Provider selection belongs here; authorization, catalog transitions, and
 // operator-selected action policies remain owned by the shared tool service.
 const reviewedPolicies: ReviewedToolPolicy[] = [
+  ...REST_CONNECTORS.map(connector => ({
+    sourceTemplateKey: connector.sourceTemplateKey,
+    quarantineNewEntries: true,
+    classifyRisk: (tool: ToolDescriptor) => connector.tools.some(candidate => candidate.name === tool.name) ? connector.risk(tool.name) : null,
+    matchesConnection: connector.matches,
+  })),
   {
     sourceTemplateKey: "railway",
     quarantineNewEntries: true,
@@ -43,7 +51,25 @@ const reviewedPolicies: ReviewedToolPolicy[] = [
   })),
   { sourceTemplateKey: "enterpret", quarantineNewEntries: true, classifyRisk: enterpretRisk },
   { sourceTemplateKey: "braintrust", quarantineNewEntries: true, classifyRisk: braintrustRisk },
+  { sourceTemplateKey: "okara", quarantineNewEntries: true, classifyRisk: okaraRisk },
 ];
+
+/**
+ * A reviewed tool list declared in the connector's own definition. This is
+ * how a connector without provider code (including one a plugin provides)
+ * gets the same reviewed risk wherever its definition is installed.
+ */
+function declaredPolicy(sourceTemplateKey: string | null | undefined): ReviewedToolPolicy | null {
+  if (!sourceTemplateKey) return null;
+  const app = getConnectableAppDefinition(sourceTemplateKey);
+  const review = app?.reviewedTools;
+  if (!review) return null;
+  return {
+    sourceTemplateKey,
+    quarantineNewEntries: review.quarantineNewEntries ?? false,
+    classifyRisk: tool => reviewedToolRisk(review, tool),
+  };
+}
 
 const bySource = new Map(reviewedPolicies.map(policy => [policy.sourceTemplateKey, policy]));
 
@@ -53,7 +79,8 @@ export function connectorToolPolicy(sourceTemplateKey?: string | null, connectio
   quarantineNewEntries: boolean;
 } {
   const policy = (connection && reviewedPolicies.find(candidate => candidate.matchesEndpoint?.(connection)))
-    || bySource.get(sourceTemplateKey ?? "");
+    || bySource.get(sourceTemplateKey ?? "")
+    || declaredPolicy(sourceTemplateKey);
   return {
     sourceTemplateKey: policy?.sourceTemplateKey ?? sourceTemplateKey ?? null,
     classifyRisk: policy?.classifyRisk,

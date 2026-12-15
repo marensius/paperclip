@@ -1,3 +1,8 @@
+import { notifyGitHubWebhookRecovery } from "./webhook-recovery-notifications.js";
+import {
+  emitChatChannelConnectedAfterCommit,
+  emitChatChannelDisconnectedAfterCommit,
+} from "../telemetry.js";
 import type { VerifiedProviderIdentity } from "../runtime-types.js";
 
 import type { EndpointRow, DbTransaction, LifecycleRuntimeFence, InternalSetupState } from "../runtime-types.js";
@@ -148,6 +153,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
             currentInstallationRemovalReason ??
               "GitHub App installation was removed",
           ).slice(0, MAX_ERROR_TEXT);
+          await notifyGitHubWebhookRecovery(tx, { kind: "endpoint", id: currentEndpoint.id });
           await tx
             .update(chatEndpoints)
             .set({
@@ -162,6 +168,13 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               updatedAt: revokedAt,
             })
             .where(eq(chatEndpoints.id, current.id));
+          if (current.status !== "revoked" && current.status !== "archived") {
+            emitChatChannelDisconnectedAfterCommit({
+              endpoint: current,
+              reason: "revoked",
+              previousStatus: current.status,
+            });
+          }
           await tx
             .update(toolConnections)
             .set({
@@ -247,6 +260,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
       if (upgradingLegacyIdentity) {
         await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          await notifyGitHubWebhookRecovery(tx, { kind: "endpoint", id: currentEndpoint.id });
           await tx
             .update(chatEndpoints)
             .set({
@@ -299,6 +313,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
       await db.transaction(async (tx) => {
         await credentialLease.assertOwned(tx);
         if (intentionallyUnavailable) {
+          await notifyGitHubWebhookRecovery(tx, { kind: "endpoint", id: currentEndpoint.id });
           await tx
             .update(chatEndpoints)
             .set({
@@ -320,6 +335,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
             canonical.endpoint.setup.step === "complete"
               ? "active"
               : "verifying";
+          await notifyGitHubWebhookRecovery(tx, { kind: "endpoint", id: currentEndpoint.id });
           await tx
             .update(chatEndpoints)
             .set({
@@ -356,6 +372,12 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
             .where(
               eq(toolConnections.id, canonical.endpoint.connectionId),
             );
+          if (status === "active" && canonical.endpoint.status !== "active") {
+            emitChatChannelConnectedAfterCommit({
+              endpoint: canonical.endpoint,
+              transition: "resumed",
+            });
+          }
         }
         await notifyChatDeliveryWork(tx);
         await tx
@@ -401,6 +423,7 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
         const terminal = candidate.attempts + 1 >= 5;
         await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          await notifyGitHubWebhookRecovery(tx, { kind: "endpoint", id: currentEndpoint.id });
           await tx
             .update(chatEndpoints)
             .set({

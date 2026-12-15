@@ -1,13 +1,14 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
+  applyPendingMigrations,
   activityLog,
   agentConfigRevisions,
   agents,
   agentWakeupRequests,
   builtInManagedResources,
-  cases,
   companies,
   companySkillVersions,
   companySkills,
@@ -41,7 +42,8 @@ import { deriveIssuePrefixBase } from "../services/issue-prefix.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { builtInAgentService, reconcileBuiltInAgentsOnStartup } from "../services/built-in-agents.js";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_COMPANIES_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 if (!embeddedPostgresSupport.supported) {
@@ -57,10 +59,12 @@ describeEmbeddedPostgres("companyService", () => {
     lifecycleWorker = startAgentLifecycle(db, { ...createLifecycleDriver(db, {} as never),
       requiredPluginIds: async () => [], runPlugin: async () => "complete" }, () => true);
   });
+  const lifecycleStateFor = (status: typeof agents.$inferInsert["status"]): NonNullable<typeof agents.$inferInsert["lifecycleState"]> =>
+    status === "paused" || status === "pending_approval" || status === "terminated" ? status : "ready";
   async function insertAgents(input: typeof agents.$inferInsert | Array<typeof agents.$inferInsert>) {
     const rows = Array.isArray(input) ? input : [input];
     await db.insert(agents).values(rows.map(row => ({ ...row,
-      lifecycleState: ["paused", "pending_approval", "terminated"].includes(row.status ?? "") ? row.status! : "ready",
+      lifecycleState: lifecycleStateFor(row.status),
       lifecycleHolds: row.status === "paused" ? [row.pauseReason ?? "manual"] : [],
     })));
   }
@@ -68,8 +72,9 @@ describeEmbeddedPostgres("companyService", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-company-service-");
-    db = createDb(tempDb.connectionString);
+    if (externalUrl) await applyPendingMigrations(externalUrl);
+    else tempDb = await startEmbeddedPostgresTestDatabase("paperclip-company-service-");
+    db = createDb(externalUrl ?? tempDb!.connectionString);
   }, 20_000);
 
   afterEach(async () => {
@@ -87,12 +92,12 @@ describeEmbeddedPostgres("companyService", () => {
     await db.delete(agents);
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
-    await db.delete(cases);
     await db.delete(issues);
     await db.delete(companies);
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
 
@@ -1011,13 +1016,6 @@ describeEmbeddedPostgres("companyService", () => {
         // A pre-identifier issue must survive the re-key untouched.
         { companyId, title: "Unnumbered", issueNumber: null, identifier: null },
       ]);
-      await db.insert(cases).values({
-        companyId,
-        caseNumber: 3,
-        identifier: `${issuePrefix}-C3`,
-        caseType: "decision",
-        title: "A case",
-      });
       return companyId;
     }
 
@@ -1036,17 +1034,12 @@ describeEmbeddedPostgres("companyService", () => {
         .select({ identifier: issues.identifier })
         .from(issues)
         .where(eq(issues.companyId, companyId));
-      const caseRows = await db
-        .select({ identifier: cases.identifier })
-        .from(cases)
-        .where(eq(cases.companyId, companyId));
       return {
         issues: sortIdentifiers(issueRows.map((row) => row.identifier)),
-        cases: sortIdentifiers(caseRows.map((row) => row.identifier)),
       };
     }
 
-    it("re-derives the prefix and re-keys both identifier tables on a managed instance", async () => {
+    it("re-derives the prefix and re-keys issue identifiers on a managed instance", async () => {
       const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
 
       const updated = await companyService(db).update(
@@ -1058,7 +1051,6 @@ describeEmbeddedPostgres("companyService", () => {
       expect(updated).toMatchObject({ name: "Northwind Traders", issuePrefix: "NOR" });
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["NOR-1", "NOR-12", null],
-        cases: ["NOR-C3"],
       });
 
       const logged = await db
@@ -1076,7 +1068,6 @@ describeEmbeddedPostgres("companyService", () => {
           previousIssuePrefix: "ACM",
           issuePrefix: "NOR",
           issuesRekeyed: 2,
-          casesRekeyed: 1,
         },
       });
     });
@@ -1094,7 +1085,6 @@ describeEmbeddedPostgres("companyService", () => {
       expect(updated?.issuePrefix).toBe("NORA");
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["NORA-1", "NORA-12", null],
-        cases: ["NORA-C3"],
       });
     });
 
@@ -1112,7 +1102,6 @@ describeEmbeddedPostgres("companyService", () => {
       expect(updated?.issuePrefix).toBe("ACMA");
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["ACMA-1", "ACMA-12", null],
-        cases: ["ACMA-C3"],
       });
       const logged = await db
         .select({ id: activityLog.id })
@@ -1142,7 +1131,6 @@ describeEmbeddedPostgres("companyService", () => {
       expect(["NOR", "ZEN"]).toContain(prefix);
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: [`${prefix}-1`, `${prefix}-12`, null],
-        cases: [`${prefix}-C3`],
       });
     });
 
@@ -1168,7 +1156,6 @@ describeEmbeddedPostgres("companyService", () => {
       expect(company!.issuePrefix.startsWith(deriveIssuePrefixBase(company!.name))).toBe(true);
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: [`${company!.issuePrefix}-1`, `${company!.issuePrefix}-12`, null],
-        cases: [`${company!.issuePrefix}-C3`],
       });
     });
 
@@ -1184,7 +1171,6 @@ describeEmbeddedPostgres("companyService", () => {
       expect(updated?.issuePrefix).toBe("ACM");
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["ACM-1", "ACM-12", null],
-        cases: ["ACM-C3"],
       });
     });
 
@@ -1201,7 +1187,6 @@ describeEmbeddedPostgres("companyService", () => {
       expect(updated).toMatchObject({ name: "Northwind Traders", issuePrefix: "ACM" });
       await expect(readIdentifiers(companyId)).resolves.toEqual({
         issues: ["ACM-1", "ACM-12", null],
-        cases: ["ACM-C3"],
       });
     });
   });

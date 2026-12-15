@@ -1,6 +1,5 @@
-import { Readable } from "node:stream";
 import express from "express";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -23,10 +22,13 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import {
+  createArtifactsTestStorageService as createStorageService,
+  seedArtifactPreviewTreeFixture,
+} from "./helpers/company-artifacts-fixtures.js";
 import { errorHandler } from "../middleware/index.js";
 import { companyRoutes } from "../routes/companies.js";
 import { companyArtifactsService } from "../services/company-artifacts.js";
-import type { StorageService } from "../storage/types.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -35,25 +37,6 @@ if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping embedded Postgres company artifacts tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
   );
-}
-
-function createStorageService(files: Record<string, Buffer> = {}): StorageService {
-  return {
-    provider: "local_disk",
-    putFile: vi.fn(),
-    getObject: vi.fn(async (_companyId, objectKey, options) => {
-      const body = files[objectKey] ?? Buffer.alloc(0);
-      const range = options?.range;
-      const ranged = range ? body.subarray(range.start, range.end + 1) : body;
-      return {
-        stream: Readable.from(ranged),
-        contentType: "text/plain",
-        contentLength: ranged.length,
-      };
-    }),
-    headObject: vi.fn(),
-    deleteObject: vi.fn(),
-  };
 }
 
 describeEmbeddedPostgres("companyArtifactsService", () => {
@@ -403,6 +386,42 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
     );
     expect(incompatibleKind.status).toBe(200);
     expect(incompatibleKind.body).toEqual({ artifacts: [], nextCursor: null });
+  });
+
+  it("lists only artifacts on tasks the caller can read", async () => {
+    const previousMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      const { companyId, issueId } = await seedArtifacts();
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: sql`${issues.id}`, responsibleUserId: "owner-user" })
+        .where(eq(issues.companyId, companyId));
+      const list = async (userId: string, search = "limit=50") => {
+        const app = express();
+        app.use((req, _res, next) => {
+          req.actor = { type: "board", userId, source: "session", companyIds: [companyId],
+            memberships: [{ companyId, membershipRole: "viewer", status: "active" }] };
+          next();
+        });
+        app.use("/api/companies", companyRoutes(db, createStorageService()));
+        app.use(errorHandler);
+        return request(app).get(`/api/companies/${companyId}/artifacts?${search}`);
+      };
+      const outsider = await list("user-1");
+      expect(outsider.status).toBe(200);
+      expect(outsider.body.artifacts).toEqual([]);
+      expect((await list("owner-user")).body.artifacts.length).toBeGreaterThan(0);
+      // A task id in the group selector reveals nothing about an unreadable task.
+      for (const groupBy of ["task", "parent_task"]) {
+        const grouped = await list("user-1", `groupBy=${groupBy}&groupIssueId=${issueId}`);
+        expect(grouped.status).toBe(200);
+        expect(grouped.body).toEqual({ artifacts: [], selectedGroup: null, nextCursor: null });
+        expect((await list("user-1", `groupBy=${groupBy}`)).body.artifacts).toEqual([]);
+      }
+      expect((await list("owner-user", `groupBy=task&groupIssueId=${issueId}`)).body.selectedGroup).toMatchObject({ issue: { id: issueId } });
+    } finally {
+      if (previousMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
+    }
   });
 
   it("returns an empty starred view for agent callers", async () => {
@@ -773,6 +792,20 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
     ]);
   });
 
+  it("orders task groups by their newest artifact, not by the task's own activity", async () => {
+    const { companyId, issueId } = await seedArtifacts();
+    await db.update(issues).set({ updatedAt: new Date("2026-06-01T00:00:00.000Z") }).where(eq(issues.id, issueId));
+
+    const grouped = await companyArtifactsService(db, createStorageService()).list(companyId, {
+      groupBy: "task",
+      limit: 10,
+    });
+    expect(grouped.groups?.map((group) => group.issue.identifier)).toEqual(["PAP-2", "PAP-1"]);
+    for (const group of grouped.groups ?? []) {
+      expect(group.updatedAt).toBe(group.previewArtifacts[0]?.updatedAt);
+    }
+  });
+
   it("paginates grouped task lists with the active group cursor", async () => {
     const { companyId } = await seedArtifacts();
 
@@ -893,6 +926,51 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
       selectedGroup: null,
       nextCursor: null,
     });
+  });
+
+  it("hydrates text attachment and document previews only for returned pages across ungrouped, task, and parent_task modes", async () => {
+    const { companyId, files, rootIds, grandchildIds } = await seedArtifactPreviewTreeFixture(db);
+    const storage = createStorageService(files);
+    const svc = companyArtifactsService(db, storage);
+
+    const ungrouped = await svc.list(companyId, { limit: 3 });
+    expect(ungrouped.artifacts).toHaveLength(3);
+    expect(ungrouped.nextCursor).toEqual(expect.any(String));
+    expect(storage.getObject).toHaveBeenCalledTimes(ungrouped.artifacts.filter((a) => a.source === "attachment").length);
+    expect(ungrouped.artifacts.find((a) => a.source === "document")?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(ungrouped.artifacts.find((a) => a.source === "attachment")?.previewText).toBe("Text body for tree 15");
+
+    vi.mocked(storage.getObject).mockClear();
+    const byTask = await svc.list(companyId, { groupBy: "task", limit: 2 });
+    expect(byTask.artifacts).toEqual([]);
+    expect(byTask.groups).toHaveLength(2);
+    expect(byTask.nextCursor).toEqual(expect.any(String));
+    expect(storage.getObject).toHaveBeenCalledTimes((byTask.groups ?? []).flatMap((g) => g.previewArtifacts).filter((a) => a.source === "attachment").length);
+    expect(byTask.groups?.[0]?.previewArtifacts[0]?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(byTask.groups?.[1]?.previewArtifacts[0]?.previewText).toBe("Text body for tree 15");
+
+    vi.mocked(storage.getObject).mockClear();
+    const byParent = await svc.list(companyId, { groupBy: "parent_task", limit: 2 });
+    expect(byParent.artifacts).toEqual([]);
+    expect(byParent.groups).toHaveLength(2);
+    expect(byParent.nextCursor).toEqual(expect.any(String));
+    expect(byParent.groups?.map((group) => ({
+      id: group.issue.id,
+      count: group.count,
+      previews: group.previewArtifacts.map((artifact) => artifact.previewText),
+    }))).toEqual([
+      { id: rootIds[14], count: 2, previews: ["Report 15 Summary body for document 15.", "Text body for tree 15"] },
+      { id: rootIds[13], count: 2, previews: ["Report 14 Summary body for document 14.", "Text body for tree 14"] },
+    ]);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    vi.mocked(storage.getObject).mockClear();
+    const selectedParent = await svc.list(companyId, { groupBy: "parent_task", groupIssueId: grandchildIds[14], limit: 1 });
+    expect(selectedParent.selectedGroup).toMatchObject({ id: `parent_task:${rootIds[14]}`, count: 2 });
+    expect(selectedParent.artifacts).toHaveLength(1);
+    expect(selectedParent.artifacts[0]?.previewText).toBe("Report 15 Summary body for document 15.");
+    expect(selectedParent.selectedGroup?.previewArtifacts[1]?.previewText).toBe("Text body for tree 15");
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
   });
 });
 

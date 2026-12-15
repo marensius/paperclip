@@ -1,5 +1,6 @@
 import { composeCopilotSystemInstructions, COPILOT_TASK_ORIENTATION_INSTRUCTIONS } from "./copilot-profile.js";
 import { configuredEnvironmentProjection } from "../../configured-environment.js";
+import { preconfiguredHomeEnvironment } from "../preconfigured-home.js";
 import {
   chmod,
   lstat,
@@ -14,11 +15,12 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { acpxSidecarErrorCode } from "../../cli/acpx-sidecar-input.js";
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
 import { createAcpxRecoveryBinding } from "./recovery-identity.js";
 import {
@@ -49,7 +51,7 @@ describe("ACPX runtime sandbox", () => {
     } });
     const config = await readFile(join(sandbox.agentHomeDirectory, "config.toml"), "utf8");
     const keys = JSON.parse(config.split("\n").find(line => line.startsWith("include_only = "))?.slice("include_only = ".length) ?? "[]");
-    expect(keys).toEqual(expect.arrayContaining(Object.keys(pages)));
+    expect(keys).toEqual(expect.arrayContaining([...Object.keys(pages), "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"]));
     expect(keys).not.toContain("OPENAI_API_KEY");
     expect(keys).not.toContain("HOST_SECRET");
     expect(keys).not.toContain("PAPERCLIP_OBSERVABILITY_CODEX_CONFIG");
@@ -68,9 +70,19 @@ describe("ACPX runtime sandbox", () => {
     const config = join(providerHome, agent === "claude" ? "settings.json" : "config.toml");
     const contents = agent === "claude" ? '{"permissions":{"ask":["Bash"]}}' : 'approval_policy = "never"';
     await writeFile(config, contents);
-    const environment = { HOME: home, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
+    const environment = { HOME: home, XDG_CACHE_HOME: join(home, "custom-cache"), PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", PATH: "/usr/bin:/bin" };
+    const expectedHostUser = userInfo().username;
     for (let attempt = 0; attempt < 2; attempt++) {
       const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, environment });
+      expect(sandbox.launchEnvironment.XDG_CACHE_HOME).toBe(environment.XDG_CACHE_HOME);
+      expect(sandbox.launchEnvironment.USER).toBe(expectedHostUser);
+      expect(sandbox.launchEnvironment.LOGNAME).toBe(expectedHostUser);
+      expect(sandbox.persistedEnvironment.USER).toBe(expectedHostUser);
+      expect(sandbox.persistedEnvironment.LOGNAME).toBe(expectedHostUser);
+      if (agent === "claude") {
+        expect(sandbox.launchEnvironment.CLAUDE_CONFIG_DIR).toBeUndefined();
+        expect(sandbox.persistedEnvironment.CLAUDE_CONFIG_DIR).toBeUndefined();
+      }
       expect(sandbox.homeDirectory).toBe(await realpath(home));
       expect(sandbox.agentHomeDirectory).toBe(await realpath(providerHome));
       expect(sandbox.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBeUndefined();
@@ -78,6 +90,162 @@ describe("ACPX runtime sandbox", () => {
       expect(await readFile(config, "utf8")).toBe(contents);
       expect((await stat(home)).mode & 0o777).toBe(0o755);
       await expect(stat(join(sandbox.root, "home"))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  });
+
+  it("preserves explicit preconfigured USER/LOGNAME and CLAUDE_CONFIG_DIR, rejects invalid user identities, and keeps isolated sandboxes stripped", async () => {
+    const fixture = await sandboxFixture("claude");
+    const home = join(temporaryDirectories.at(-1)!, "operator-home");
+    const explicitClaudeDir = join(home, "custom-claude");
+    await mkdir(explicitClaudeDir, { recursive: true, mode: 0o755 });
+
+    const preconfigured = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        USER: "operator-user",
+        LOGNAME: "operator-logname",
+        CLAUDE_CONFIG_DIR: explicitClaudeDir,
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+        PATH: "/usr/bin:/bin",
+      },
+    });
+    expect(preconfigured.launchEnvironment.USER).toBe("operator-user");
+    expect(preconfigured.launchEnvironment.LOGNAME).toBe("operator-logname");
+    expect(preconfigured.launchEnvironment.CLAUDE_CONFIG_DIR).toBe(explicitClaudeDir);
+    expect(preconfigured.persistedEnvironment.USER).toBe("operator-user");
+    expect(preconfigured.persistedEnvironment.LOGNAME).toBe("operator-logname");
+    expect(preconfigured.persistedEnvironment.CLAUDE_CONFIG_DIR).toBe(explicitClaudeDir);
+
+    const userFromLogname = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        LOGNAME: "logname-only",
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+      },
+    });
+    expect(userFromLogname.launchEnvironment.USER).toBe("logname-only");
+    expect(userFromLogname.launchEnvironment.LOGNAME).toBe("logname-only");
+    expect(userFromLogname.launchEnvironment.CLAUDE_CONFIG_DIR).toBeUndefined();
+
+    const domainUser = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        USER: "CORP\\operator",
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+      },
+    });
+    expect(domainUser.launchEnvironment.USER).toBe("CORP\\operator");
+    expect(domainUser.launchEnvironment.LOGNAME).toBe("CORP\\operator");
+
+    for (const invalid of ["", "   ", "-option", "bad\nuser", "bad\ruser", "bad\0user", "bad/user"]) {
+      await expect(
+        prepareAcpxRuntimeSandbox({
+          binding: fixture.binding,
+          agent: "claude",
+          environment: {
+            HOME: home,
+            USER: invalid,
+            PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+          },
+        }),
+      ).rejects.toThrow("preconfigured_home_invalid");
+    }
+
+    const isolatedFixture = await sandboxFixture("claude");
+    const isolated = await prepareAcpxRuntimeSandbox({
+      binding: isolatedFixture.binding,
+      agent: "claude",
+      environment: {
+        HOME: home,
+        USER: "ambient-host-user",
+        LOGNAME: "ambient-host-logname",
+        PATH: "/usr/bin:/bin",
+      },
+    });
+    expect(isolated.launchEnvironment.USER).toBeUndefined();
+    expect(isolated.launchEnvironment.LOGNAME).toBeUndefined();
+    expect(isolated.persistedEnvironment.USER).toBeUndefined();
+    expect(isolated.persistedEnvironment.LOGNAME).toBeUndefined();
+
+    // Recovery identity continues to bind only directory paths so saved sessions from
+    // earlier releases carry forward unchanged regardless of USER/LOGNAME resolution.
+    const profile = resolveQualifiedAcpxProfile("claude", fixture.binding.requestedModel);
+    const savedReleaseHomeBinding = { HOME: await realpath(home) };
+    const currentHomeBinding = preconfiguredHomeEnvironment({
+      HOME: home,
+      USER: "operator-user",
+      LOGNAME: "operator-logname",
+      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+    });
+    expect(currentHomeBinding).toEqual(savedReleaseHomeBinding);
+    const savedBinding = await createAcpxRecoveryBinding({
+      runtimeDirectory: join(fixture.root, "runtime"),
+      normalizedSessionId: "saved-preconfigured-session",
+      workingDirectory: fixture.binding.workspacePath,
+      profile,
+      requestedModel: fixture.binding.requestedModel,
+      permissionMode: "approve-all",
+      homeBinding: savedReleaseHomeBinding,
+    });
+    const resumedBinding = await createAcpxRecoveryBinding({
+      runtimeDirectory: join(fixture.root, "runtime"),
+      normalizedSessionId: "saved-preconfigured-session",
+      workingDirectory: fixture.binding.workspacePath,
+      profile,
+      requestedModel: fixture.binding.requestedModel,
+      permissionMode: "approve-all",
+      homeBinding: currentHomeBinding,
+    });
+    expect(resumedBinding.profileDigest).toBe(savedBinding.profileDigest);
+    expect(resumedBinding.profileSessionKey).toBe(savedBinding.profileSessionKey);
+  });
+
+  it("reuses a prepared Claude home without importing old permission settings", async () => {
+    const fixture = await sandboxFixture("claude");
+    const home = await realpath(fixture.root);
+    const profile = join(home, "profile");
+    await mkdir(profile, {mode: 0o700});
+    const skills = join(home, "skills");
+    await mkdir(skills);
+    await writeFile(join(skills, "SKILL.md"), "Shared skills");
+    await symlink(skills, join(profile, "skills"));
+    await writeFile(join(profile, "settings.json"), '{"agentOwned":true}');
+    const environment = { HOME: home, PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME: profile };
+    const first = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent: "claude", environment, providerPolicy: {readOnly:true} });
+    await first.initializeOwnedConfiguration!();
+    expect(first.agentHomeDirectory).toBe(profile);
+    expect(first.launchEnvironment.CLAUDE_CONFIG_DIR).toBe(profile);
+    expect(first.persistedEnvironment.CLAUDE_CONFIG_DIR).toBe(profile);
+    expect(first.launchEnvironment.USER).toBe(userInfo().username);
+    expect(first.launchEnvironment.LOGNAME).toBe(userInfo().username);
+    expect(first.persistedEnvironment.USER).toBe(userInfo().username);
+    expect(first.persistedEnvironment.LOGNAME).toBe(userInfo().username);
+    expect(first.launchEnvironment.PAPERCLIP_ACPX_ISOLATED_CONTEXT).toBe("1");
+    expect(first.protectedPaths).toContain(profile);
+    const settings = JSON.parse(await readFile(join(profile, "settings.json"), "utf8"));
+    expect(settings.agentOwned).toBeUndefined();
+    expect(settings.model).toBe(fixture.binding.requestedModel);
+    expect(await readFile(join(profile, "skills", "SKILL.md"), "utf8")).toBe("Shared skills");
+    const other = await sandboxFixture("claude");
+    const second = await prepareAcpxRuntimeSandbox({ binding: other.binding, agent: "claude", environment });
+    expect(second.agentHomeDirectory).toBe(profile);
+    expect(second.root).not.toBe(first.root);
+    const conflicting = { ...environment, CLAUDE_CONFIG_DIR: "ignored-relative-path" };
+    const overridden = await prepareAcpxRuntimeSandbox({ binding: other.binding, agent: "claude", environment: conflicting });
+    expect(overridden.agentHomeDirectory).toBe(profile);
+    expect(overridden.launchEnvironment.CLAUDE_CONFIG_DIR).toBe(profile);
+    expect(conflicting.CLAUDE_CONFIG_DIR).toBe("ignored-relative-path");
+    expect(preconfiguredHomeEnvironment(conflicting)).toEqual(preconfiguredHomeEnvironment(environment));
+    const alias = join(home, "profile-alias");
+    await symlink(profile, alias);
+    for (const invalid of ["relative-profile", alias]) {
+      await expect(prepareAcpxRuntimeSandbox({ binding: other.binding, agent: "claude", environment: {...environment, PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME: invalid} })).rejects.toThrow("prepared_harness_home_invalid");
     }
   });
 
@@ -99,6 +267,14 @@ describe("ACPX runtime sandbox", () => {
     expect((await stat(requirementsPath)).mode & 0o777).toBe(0o600);
   });
 
+  it.each([true, false])("preserves Grok search policy %s above compatible project settings", async disabled => {
+    const fixture = await sandboxFixture("grok");
+    const sandbox = await prepareAcpxRuntimeSandbox({ binding: { ...fixture.binding, grokDisableWebSearch: disabled }, agent: "grok" });
+    expect(await readFile(join(sandbox.agentHomeDirectory, "config.toml"), "utf8")).toContain(`disable_web_search = ${disabled}`);
+    const requirements = await readFile(join(sandbox.agentHomeDirectory, "requirements.toml"), "utf8");
+    expect(requirements.includes("disable_web_search = true")).toBe(disabled);
+  });
+
   it("keeps provider credentials outside identity-enabled Codex shell commands", async () => {
     const fixture = await sandboxFixture("codex");
     const sandbox = await prepareAcpxRuntimeSandbox({
@@ -117,6 +293,73 @@ describe("ACPX runtime sandbox", () => {
     expect(keys).not.toContain("MY_SERVICE_TOKEN");
     expect(sandbox.launchEnvironment.OPENAI_API_KEY).toBe("provider-secret");
     for (const value of ["provider-secret", "configured-secret", "scoped-run-token", "private-identity"]) expect(config).not.toContain(value);
+  });
+
+  it("seeds an isolated Antigravity API-key profile without inherited login/configuration", async () => {
+    const fixture = await sandboxFixture("antigravity");
+    const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent: "antigravity",
+      environment: { GEMINI_API_KEY: "bound-key", GEMINI_HOME: "/foreign/profile", GOOGLE_APPLICATION_CREDENTIALS: "/foreign/adc.json" } });
+    await sandbox.initializeOwnedConfiguration?.();
+    expect(sandbox.launchEnvironment.GEMINI_HOME).toBe(sandbox.agentHomeDirectory);
+    expect(sandbox.launchEnvironment.AGY_ACP_FORCE_FILE_STORAGE).toBe("1");
+    expect(sandbox.launchEnvironment.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
+    const settings = join(sandbox.agentHomeDirectory, "antigravity-acp/settings.json");
+    expect(JSON.parse(await readFile(settings, "utf8"))).toEqual({ auth: { type: "gemini-api-key" } });
+    expect((await stat(settings)).mode & 0o777).toBe(0o600);
+    expect(JSON.stringify(sandbox.persistedEnvironment)).not.toContain("bound-key");
+  });
+
+  it("writes useG1Credits=true by default and useG1Credits=false when disabled for Antigravity Google sign-in", async () => {
+    const fixture = await sandboxFixture("antigravity");
+    const defaultSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({ refresh_token: "fixture-token" }),
+      },
+    });
+    await defaultSandbox.initializeOwnedConfiguration?.();
+    const defaultCliSettings = join(defaultSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(defaultCliSettings, "utf8"))).toEqual({ useG1Credits: true });
+    expect((await stat(defaultCliSettings)).mode & 0o777).toBe(0o600);
+    const defaultConfig = join(defaultSandbox.agentHomeDirectory, "config/config.json");
+    expect(JSON.parse(await readFile(defaultConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
+    expect((await stat(defaultConfig)).mode & 0o777).toBe(0o600);
+
+    // Seed unrelated top-level and userSettings keys and verify they survive when toggling useAiCredits off.
+    await writeFile(
+      defaultConfig,
+      `${JSON.stringify({ theme: "dark", userSettings: { telemetry: false, useAiCredits: true } })}\n`,
+    );
+
+    const disabledSandbox = await prepareAcpxRuntimeSandbox({
+      binding: fixture.binding,
+      agent: "antigravity",
+      environment: {
+        PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({
+          refresh_token: "fixture-token",
+          paperclip: { usePaidCredits: false },
+        }),
+      },
+    });
+    await disabledSandbox.initializeOwnedConfiguration?.();
+    const disabledCliSettings = join(disabledSandbox.agentHomeDirectory, "antigravity-cli/settings.json");
+    expect(JSON.parse(await readFile(disabledCliSettings, "utf8"))).toEqual({ useG1Credits: false });
+    const disabledConfig = join(disabledSandbox.agentHomeDirectory, "config/config.json");
+    expect(JSON.parse(await readFile(disabledConfig, "utf8"))).toEqual({
+      theme: "dark",
+      userSettings: { telemetry: false, useAiCredits: false },
+    });
+
+    // Replace config.json with a symlink and verify initialization does not follow or mutate its target.
+    const unrelatedTarget = join(fixture.root, "unrelated-config.json");
+    await writeFile(unrelatedTarget, JSON.stringify({ secret: "do-not-import" }));
+    await rm(disabledConfig);
+    await symlink(unrelatedTarget, disabledConfig);
+    await defaultSandbox.initializeOwnedConfiguration?.();
+    expect((await lstat(disabledConfig)).isSymbolicLink()).toBe(false);
+    expect(JSON.parse(await readFile(unrelatedTarget, "utf8"))).toEqual({ secret: "do-not-import" });
+    expect(JSON.parse(await readFile(disabledConfig, "utf8"))).toEqual({ userSettings: { useAiCredits: true } });
   });
 
   it.each(["claude-sonnet-5", "sonnet", "custom-deployment-id"])(
@@ -149,6 +392,17 @@ describe("ACPX runtime sandbox", () => {
       }
     }
   });
+
+  it.each(["approve-reads", "approve-paperclip", "deny-all", "approve-all"] as const)(
+    "denies Claude's self-scheduling tools in isolated settings under %s",
+    async (permissionMode) => {
+      const fixture = await sandboxFixture("claude");
+      const sandbox = await prepareAcpxRuntimeSandbox({ binding: { ...fixture.binding, permissionMode }, agent: "claude" });
+      await sandbox.initializeOwnedConfiguration?.();
+      const settings = JSON.parse(await readFile(join(sandbox.agentHomeDirectory, "settings.json"), "utf8"));
+      expect(settings.permissions.deny).toEqual(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]);
+    },
+  );
 
   it("restores bound Claude effort in private settings across cold connections", async () => {
     const fixture = await sandboxFixture("claude");
@@ -295,6 +549,27 @@ describe("ACPX runtime sandbox", () => {
       await expect(prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent: "pi", providerPolicy: { readOnly: false, readRoots } })).rejects.toThrow();
     }
     await expect(prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent: "pi", providerPolicy: { readOnly: false, systemInstructions: "x".repeat(32 * 1024 + 1) } })).rejects.toThrow("bounded size");
+  });
+
+  it.each(["claude", "codex", "grok", "antigravity"] as const)("admits %s instructions that the sandbox does not deliver, whatever their size", async (agent) => {
+    const fixture = await sandboxFixture(agent);
+    const systemInstructions = "x".repeat(54_734);
+    const sandbox = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, providerPolicy: { readOnly: false, systemInstructions } });
+    expect(Object.values(sandbox.launchEnvironment).some(value => value?.includes(systemInstructions))).toBe(false);
+  });
+
+  it.each(["pi", "cursor"] as const)("rejects oversized %s instructions with the instructions admission code", async (agent) => {
+    const fixture = await sandboxFixture(agent);
+    const failure = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent, providerPolicy: { readOnly: false, systemInstructions: "x".repeat(32 * 1024 + 1) } }).catch(error => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure.message).toMatch(/bounded size/);
+    expect(acpxSidecarErrorCode(failure)).toBe("ACPX_ADMISSION_INSTRUCTIONS");
+  });
+
+  it("rejects instructions containing NUL with the instructions admission code", async () => {
+    const fixture = await sandboxFixture("claude");
+    const failure = await prepareAcpxRuntimeSandbox({ binding: fixture.binding, agent: "claude", providerPolicy: { readOnly: false, systemInstructions: "a\0b" } }).catch(error => error);
+    expect(acpxSidecarErrorCode(failure)).toBe("ACPX_ADMISSION_INSTRUCTIONS");
   });
 
   it("re-prepares and re-synchronizes an existing private sandbox", async () => {
@@ -503,7 +778,7 @@ it("refreshes Copilot native instructions privately on every admission, includin
   expect(await readFile(path, "utf8")).toBe(composed(""));
 });
 
-async function sandboxFixture(agent: "pi" | "claude" | "codex" | "grok" | "cursor" | "copilot") {
+async function sandboxFixture(agent: "pi" | "claude" | "codex" | "grok" | "cursor" | "copilot" | "antigravity") {
   const root = await mkdtemp(join(tmpdir(), "paperclip-acpx-sandbox-"));
   temporaryDirectories.push(root);
   const workspace = join(root, "workspace");
@@ -516,6 +791,7 @@ async function sandboxFixture(agent: "pi" | "claude" | "codex" | "grok" | "curso
     codex: "gpt-5.6-sol",
     cursor: "provider-model-cursor",
     copilot: "provider-model-copilot",
+    antigravity: "provider-model-antigravity",
   } as const;
   const binding = await createAcpxRecoveryBinding({
     runtimeDirectory,

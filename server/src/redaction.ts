@@ -1,7 +1,36 @@
 import { redactCommandText } from "@paperclipai/adapter-utils";
-import { isPublicExecutorToolSelector, looksLikeCredentialJwt } from "@paperclipai/adapter-utils/command-redaction";
+import {
+  containsStandaloneSecretToken,
+  isPublicExecutorToolSelector,
+  looksLikeCredentialJwt,
+} from "@paperclipai/adapter-utils/command-redaction";
+import {
+  getPreservedNotionUploadGrant,
+  getPreservedSigV4PostKeys,
+  protectStructuredTransferCapabilitiesInText,
+  protectTransferCapabilityUrlParameters,
+} from "@paperclipai/adapter-utils/transfer-capabilities";
+import { looksLikeCredentialToken } from "@paperclipai/shared";
+
+export interface RedactionOptions {
+  /**
+   * Preserve strictly validated short-lived transfer capabilities (S3/R2/MinIO
+   * presigned POST fields, AWS SigV4 / GCS V4 / scoped signed upload &
+   * download URLs). Defaults to `false` so durable audit logs, summaries,
+   * transcripts, and stored state stay fail-closed.
+   */
+  preserveTransferCapabilities?: boolean;
+  /**
+   * Additionally preserve validated Notion MCP single-file upload grants
+   * (`upload_url` paired with `upload_headers.authorization`). Defaults to
+   * `false` and must only be enabled for live results from a trusted Notion
+   * file-upload tool so untrusted text cannot spoof upload bearer headers.
+   */
+  preserveNotionUploadGrant?: boolean;
+}
 
 const SECRET_FIELD_NAME_PATTERN = String.raw`[A-Za-z0-9_-]*(?:api[-_]?key|access[-_]?token|auth(?:_?token)?|token|authorization(?:[-_]?code)?|bearer|secrets?|passwd|passwords?|credentials?|jwt|private[-_]?key|cookie|connectionstring|browser[-_]?code|login[-_]?url)(?:[-_]?(?:value|header|prod(?:uction)?|dev(?:elopment)?|test|staging|primary|secondary))*`;
+const SECRET_FIELD_NAME_START = String.raw`(?<![A-Za-z0-9_-])`;
 
 const SECRET_PAYLOAD_KEY_RE = new RegExp(`^(?:${SECRET_FIELD_NAME_PATTERN})(?:_plain|_ref)?$`, "i");
 // Authorization reasons are policy decision codes, not credentials. They must
@@ -93,6 +122,7 @@ export const PAPERCLIP_PUBLIC_SCHEMA_IDS = new Set([
   "paperclip.native-execution-input.v7",
   "paperclip.native-execution-input.v8",
   "paperclip.native-execution-input.v9",
+  "paperclip.native-execution-input.v10",
   "paperclip.native-finalization.v1",
   "paperclip.native-finalization.v2",
   "paperclip.native-harness-backup-stamp.v1",
@@ -141,6 +171,7 @@ export const PAPERCLIP_PUBLIC_SCHEMA_IDS = new Set([
   "paperclip.runner.conformance.fixture.v1",
   "paperclip.runner.conformance.output.v1",
   "paperclip.runner.durable.control-plane-state.v1",
+  "paperclip.runner.durable.control-plane-state.v2",
   "paperclip.runner.durable.diagnostics.v1",
   "paperclip.runner.durable.state.v1",
   "paperclip.runner.durable.trace.v1",
@@ -218,11 +249,13 @@ export const PRP_V1_EVENT_TYPES = new Set([
   "workspace.diff.recorded",
   "workspace.file.referenced",
   "auth.credentials.updated",
+  "runtime.activity.recorded",
   "harness.starting",
   "harness.ready",
   "harness.exited",
   "harness.diagnostic",
   "plan.updated",
+  "plan.proposed",
   "tool.execution.started",
   "tool.execution.progressed",
   "tool.execution.completed",
@@ -329,6 +362,7 @@ const NATIVE_RUN_SPAN_NAMES = new Set([
   "native.result.finalize",
   "native.session.execute",
   "provider.session.continuity_break",
+  "provider.session.load",
   "provider.session.resume",
   "provider.time_to_first_agent_event",
   "provider.turn.queue",
@@ -347,6 +381,7 @@ const NATIVE_RUN_SPAN_NAMES = new Set([
   "runner.artifact.discover",
   "runner.artifact.prepare",
   "runner.prp.authenticate",
+  "runner.process.launch",
   "runner.prp.route.register",
   "runner.runtime.stage",
   "runner.session.bootstrap",
@@ -367,13 +402,13 @@ const CLI_SECRET_FLAG_RE = new RegExp(
   "i",
 );
 const JSON_SECRET_FIELD_TEXT_RE = new RegExp(
-  String.raw`((?:"|')?${SECRET_FIELD_NAME_PATTERN}(?:"|')?\s*:\s*(?:"|'))[^"'` +
+  String.raw`((?:"|')?${SECRET_FIELD_NAME_START}${SECRET_FIELD_NAME_PATTERN}(?:"|')?\s*:\s*(?:"|'))[^"'` +
     "`" +
     String.raw`\r\n]+((?:"|'))`,
   "gi",
 );
 const ESCAPED_JSON_SECRET_FIELD_TEXT_RE = new RegExp(
-  String.raw`((?:\\")?${SECRET_FIELD_NAME_PATTERN}(?:\\")?\s*:\s*(?:\\"))[^\\\r\n]+((?:\\"))`,
+  String.raw`((?:\\")?${SECRET_FIELD_NAME_START}${SECRET_FIELD_NAME_PATTERN}(?:\\")?\s*:\s*(?:\\"))[^\\\r\n]+((?:\\"))`,
   "gi",
 );
 const SECRET_TEXT_HINTS = [
@@ -390,11 +425,25 @@ const SECRET_TEXT_HINTS = [
   "cookie",
   "connectionstring",
   "sk-",
+  "sk_live_",
+  "sk_test_",
+  "rk_live_",
+  "rk_test_",
   "ghp_",
   "gho_",
   "ghu_",
   "ghs_",
   "ghr_",
+  "github_pat_",
+  "xoxb-",
+  "xoxp-",
+  "xoxa-",
+  "xoxr-",
+  "xoxs-",
+  "akia",
+  "asia",
+  "aiza",
+  "glpat-",
 ] as const;
 export const REDACTED_EVENT_VALUE = "***REDACTED***";
 
@@ -664,7 +713,7 @@ function authorizationCredentialRange(
 function redactAuthorizationCredentials(input: string): string {
   // Include compound diagnostic labels such as proxyAuthorization while the
   // value parser still requires a Basic/Bearer scheme before redacting.
-  const authorizationWord = /\b[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b/gi;
+  const authorizationWord = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b/gi;
   const parts: string[] = [];
   let copiedThrough = 0;
   let match: RegExpExecArray | null;
@@ -748,7 +797,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function sanitizeValue(value: unknown): unknown {
+function sanitizeValue(value: unknown, options?: RedactionOptions): unknown {
   if (value === null || value === undefined) return value;
   // Adapter diagnostics are provider-controlled text. Secret-bearing header or
   // command fragments can appear under otherwise innocuous keys such as
@@ -758,9 +807,9 @@ function sanitizeValue(value: unknown): unknown {
   if (typeof value === "string") {
     return looksLikeCredentialJwt(value) && !isPublicExecutorToolSelector(value)
       ? REDACTED_EVENT_VALUE
-      : redactSensitiveText(value);
+      : redactSensitiveText(value, options);
   }
-  if (Array.isArray(value)) return value.map(sanitizeValue);
+  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, options));
   if (isSecretRefBinding(value)) {
     const version = safeSecretVersion(value.version);
     return {
@@ -796,9 +845,9 @@ function sanitizeValue(value: unknown): unknown {
     };
   }
   if (isPlainBinding(value))
-    return { type: "plain", value: sanitizeValue(value.value) };
+    return { type: "plain", value: sanitizeValue(value.value, options) };
   if (!isPlainObject(value)) return value;
-  return sanitizeRecord(value);
+  return sanitizeRecord(value, options);
 }
 
 const SECRET_REFERENCE_ID_RE =
@@ -896,11 +945,87 @@ function isPaperclipSchemaDiscriminator(
   );
 }
 
+function isCredentialShapedObjectKey(key: string): boolean {
+  if (looksLikeCredentialToken(key)) return true;
+  if (key.startsWith("access.") && looksLikeCredentialToken(key.slice("access.".length))) return true;
+  return false;
+}
+
+function createRedactedObjectKeyAllocator(
+  base: string,
+  existingKeys: ReadonlySet<string>,
+): () => string {
+  let usedBase = false;
+  let nextSuffix = 2;
+  return () => {
+    if (!usedBase) {
+      usedBase = true;
+      if (!existingKeys.has(base)) return base;
+    }
+    while (existingKeys.has(`${base}_${nextSuffix}`)) {
+      nextSuffix += 1;
+    }
+    const allocated = `${base}_${nextSuffix}`;
+    nextSuffix += 1;
+    return allocated;
+  };
+}
+
 export function sanitizeRecord(
   record: Record<string, unknown>,
+  options?: RedactionOptions,
+  preservedKeys?: ReadonlySet<string>,
 ): Record<string, unknown> {
+  const preserveTransferCapabilities = options?.preserveTransferCapabilities === true;
+  const preserveNotionUploadGrant =
+    preserveTransferCapabilities && options?.preserveNotionUploadGrant === true;
+  const preservedNotionGrant = preserveNotionUploadGrant
+    ? getPreservedNotionUploadGrant(record)
+    : null;
+  const preservedSigV4PostKeys = preserveTransferCapabilities
+    ? getPreservedSigV4PostKeys(record, containsStandaloneSecretToken)
+    : null;
+  const entries = Object.entries(record);
+  let allocateRedactedKey: (() => string) | null = null;
   const redacted: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
+  for (const [key, value] of entries) {
+    if (
+      preserveTransferCapabilities &&
+      typeof value === "string" &&
+      (preservedKeys?.has(key) || preservedSigV4PostKeys?.has(key))
+    ) {
+      redacted[key] = value;
+      continue;
+    }
+    if (
+      preservedNotionGrant &&
+      key === "upload_headers" &&
+      value === preservedNotionGrant.headersRecord
+    ) {
+      redacted[key] = sanitizeRecord(
+        preservedNotionGrant.headersRecord,
+        options,
+        new Set([preservedNotionGrant.authKey]),
+      );
+      continue;
+    }
+    if (isCredentialShapedObjectKey(key)) {
+      if (!allocateRedactedKey) {
+        allocateRedactedKey = createRedactedObjectKeyAllocator(
+          REDACTED_EVENT_VALUE,
+          new Set(entries.map(([k]) => k)),
+        );
+      }
+      const safeKey = allocateRedactedKey();
+      if (isSecretRefBinding(value) || isUserSecretRefBinding(value)) {
+        redacted[safeKey] = sanitizeValue(value);
+      } else if (isPlainBinding(value)) {
+        redacted[safeKey] = { type: "plain", value: REDACTED_EVENT_VALUE };
+      } else {
+        redacted[safeKey] = REDACTED_EVENT_VALUE;
+      }
+      continue;
+    }
     if (COMMAND_ARGS_PAYLOAD_KEY_RE.test(key) && Array.isArray(value)) {
       redacted[key] = sanitizeCommandArgs(value);
       continue;
@@ -951,17 +1076,18 @@ export function sanitizeRecord(
       redacted[key] = REDACTED_EVENT_VALUE;
       continue;
     }
-    redacted[key] = sanitizeValue(value);
+    redacted[key] = sanitizeValue(value, options);
   }
   return redacted;
 }
 
 export function redactEventPayload(
   payload: Record<string, unknown> | null,
+  options?: RedactionOptions,
 ): Record<string, unknown> | null {
   if (!payload) return null;
   if (!isPlainObject(payload)) return payload;
-  const sanitized = sanitizeRecord(payload);
+  const sanitized = sanitizeRecord(payload, options);
   if (payload.schema !== NATIVE_RUN_SPAN_SCHEMA) return sanitized;
 
   // Native run span identities are controlled diagnostics emitted by
@@ -1000,22 +1126,116 @@ export function redactAgentAdapterConfig(
   // `env`; keeping it out of `sanitizeRecord` means a future change there
   // cannot alter entries this function has already redacted.
   const { env, ...rest } = adapterConfig;
-  const redactedEnv = Object.fromEntries(
-    Object.entries(env).map(([key, value]) => [key, redactAgentEnvBinding(value)]),
-  );
+  const envEntries = Object.entries(env);
+  let allocateRedactedKey: (() => string) | null = null;
+  const redactedEnv: Record<string, unknown> = {};
+  for (const [key, value] of envEntries) {
+    let safeKey = key;
+    if (isCredentialShapedObjectKey(key)) {
+      if (!allocateRedactedKey) {
+        allocateRedactedKey = createRedactedObjectKeyAllocator(
+          REDACTED_EVENT_VALUE,
+          new Set(envEntries.map(([k]) => k)),
+        );
+      }
+      safeKey = allocateRedactedKey();
+    }
+    redactedEnv[safeKey] = redactAgentEnvBinding(value);
+  }
 
   return { ...(redactEventPayload(rest) ?? {}), env: redactedEnv };
 }
 
-export function redactSensitiveText(input: string): string {
+export function redactSensitiveText(
+  input: string,
+  options?: RedactionOptions,
+): string {
   if (!maybeContainsSecretText(input)) return input;
-  return redactCommandText(
-    redactStandaloneBearerCredentials(redactAuthorizationCredentials(input))
+  const preserveTransferCapabilities =
+    options?.preserveTransferCapabilities === true;
+  if (!preserveTransferCapabilities) {
+    return redactCommandText(
+      redactStandaloneBearerCredentials(redactAuthorizationCredentials(input))
+        .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
+        .replace(
+          ESCAPED_JSON_SECRET_FIELD_TEXT_RE,
+          `$1${REDACTED_EVENT_VALUE}$2`,
+        ),
+      REDACTED_EVENT_VALUE,
+      { preserveTransferCapabilities: false },
+    );
+  }
+  const structured = protectStructuredTransferCapabilitiesInText(
+    input,
+    containsStandaloneSecretToken,
+    { preserveNotionUploadGrant: options?.preserveNotionUploadGrant === true },
+  );
+  const urls = protectTransferCapabilityUrlParameters(
+    structured.text,
+    containsStandaloneSecretToken,
+  );
+  const redacted = redactCommandText(
+    redactStandaloneBearerCredentials(redactAuthorizationCredentials(urls.text))
       .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
       .replace(
         ESCAPED_JSON_SECRET_FIELD_TEXT_RE,
         `$1${REDACTED_EVENT_VALUE}$2`,
       ),
     REDACTED_EVENT_VALUE,
+    { preserveTransferCapabilities: false },
   );
+  return structured.restore(urls.restore(redacted));
+}
+
+/**
+ * Sanitize a live native REST connector response while stripping the
+ * connector's own long-lived auth credential first and preserving only
+ * strictly validated short-lived transfer capabilities.
+ */
+export function redactConnectorResponseValue(
+  value: unknown,
+  connectorSecret: string,
+  options?: { stripSecretFromKeys?: boolean; redactKeys?: boolean },
+): unknown {
+  if (typeof value === "string") {
+    const stripped = connectorSecret
+      ? value.split(connectorSecret).join("[REDACTED]")
+      : value;
+    return redactSensitiveText(stripped, { preserveTransferCapabilities: true });
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      redactConnectorResponseValue(item, connectorSecret, options),
+    );
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sigV4PostKeys = getPreservedSigV4PostKeys(
+      record,
+      containsStandaloneSecretToken,
+    );
+    return Object.fromEntries(
+      Object.entries(record).map(([key, item]) => {
+        let safeKey = key;
+        if (options?.stripSecretFromKeys && connectorSecret) {
+          safeKey = safeKey.split(connectorSecret).join("[REDACTED]");
+        }
+        if (options?.redactKeys) {
+          safeKey = redactSensitiveText(safeKey);
+        }
+        if (
+          typeof item === "string" &&
+          (!connectorSecret || !item.includes(connectorSecret)) &&
+          sigV4PostKeys?.has(key)
+        ) {
+          return [safeKey, item];
+        }
+        return [
+          safeKey,
+          redactConnectorResponseValue(item, connectorSecret, options),
+        ];
+      }),
+    );
+  }
+  return value;
 }
