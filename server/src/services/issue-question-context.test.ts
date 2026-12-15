@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, issues, issueThreadInteractions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "../__tests__/helpers/without-agent-session-fence.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -26,10 +27,14 @@ const support = await getEmbeddedPostgresTestSupport();
         runCompanyId = randomUUID();
         await db.insert(companies).values({ id: runCompanyId, name: "Other company", issuePrefix: `F${runCompanyId.slice(0, 8)}` });
       }
-      if (audience !== "missing_run") await db.insert(heartbeatRuns).values({
-        id: runId, companyId: runCompanyId, agentId, status: "running",
-        responsibleUserId: audience === "unknown_user" ? null : "board",
-      });
+      if (audience !== "missing_run") {
+        const run = {
+          id: runId, companyId: runCompanyId, agentId, status: "running" as const,
+          responsibleUserId: audience === "unknown_user" ? null : "board",
+        };
+        if (audience === "foreign_run") await withoutAgentSessionFence(db, (tx) => tx.insert(heartbeatRuns).values(run));
+        else await db.insert(heartbeatRuns).values(run);
+      }
       const [interaction] = await db.insert(issueThreadInteractions).values({
         companyId, issueId, kind: "connection_intent", status: "pending", createdByAgentId: agentId,
         addresseeUserId: audience === "unaddressed" ? null : audience === "same_user" ? "board" : "other-user",

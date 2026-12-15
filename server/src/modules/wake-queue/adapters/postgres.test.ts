@@ -21,6 +21,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../../__tests__/helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "../../../__tests__/helpers/without-agent-session-fence.js";
 import {
   createAdmissionTransactionScope,
   createPostgresWakeQueueAdapter,
@@ -68,7 +69,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     // so the run row must go first.
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
-    await db.delete(agentWakeupRequests);
+    await withoutAgentSessionFence(db, (tx) => tx.delete(agentWakeupRequests));
     await db.delete(issueRecoveryActions);
     await db.delete(issues);
     await db.delete(agents);
@@ -161,9 +162,10 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     requestedByActorType?: string;
     requestedByActorId?: string | null;
     payload?: Record<string, unknown>;
+    bypassAgentSessionFence?: boolean;
   }): Promise<string> {
     const id = randomUUID();
-    await db.insert(agentWakeupRequests).values({
+    const insert = (runner: Db) => runner.insert(agentWakeupRequests).values({
       id,
       companyId: input.companyId,
       agentId: input.agentId,
@@ -174,6 +176,8 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       requestedByActorId: input.requestedByActorId ?? null,
       payload: { issueId: input.issueId, ...(input.payload ?? {}) },
     });
+    if (input.bypassAgentSessionFence) await withoutAgentSessionFence(db, insert);
+    else await insert(db);
     return id;
   }
 
@@ -779,7 +783,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     // timed_out, interrupted, cancelled) reaches the module's own drain logic.
     const runId = await seedRun({ companyId, agentId: finishingAgentId, contextSnapshot: { issueId }, status: "succeeded" });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
-    const wakeId = await seedDeferredWake({ companyId, agentId: foreignAgentId, issueId });
+    const wakeId = await seedDeferredWake({ companyId, agentId: foreignAgentId, issueId, bypassAgentSessionFence: true });
 
     const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
     const result = await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async (locked, ports) => {

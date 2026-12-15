@@ -13,6 +13,7 @@ import { runRetainsIssueIdentity } from "../services/task-repository-acquisition
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "./helpers/without-agent-session-fence.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -86,7 +87,8 @@ it("rechecks the current run identity while ignoring broken historical readers",
   await expect(service.assertPublicationAllowed({ ...input(), runId: randomUUID() })).rejects.toThrow("identity");
   const [foreign] = await db.insert(companies).values({ name: "Foreign current run", issuePrefix: "FCR" }).returning();
   try {
-    await db.update(heartbeatRuns).set({ companyId: foreign.id }).where(eq(heartbeatRuns.id, runIds[0]));
+    await withoutAgentSessionFence(db, (tx) =>
+      tx.update(heartbeatRuns).set({ companyId: foreign.id }).where(eq(heartbeatRuns.id, runIds[0])));
     await expect(service.assertPublicationAllowed(input())).rejects.toThrow("identity");
   } finally {
     await db.update(heartbeatRuns).set({ companyId, contextSnapshot: { issueId } }).where(eq(heartbeatRuns.id, runIds[0]));

@@ -7,6 +7,7 @@ import {
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "../../__tests__/helpers/without-agent-session-fence.js";
 import { conflict } from "../../errors.js";
 import { createHeartbeatRunPreparation } from "./run-preparation.js";
 import { createHeartbeatRunState } from "./run-state.js";
@@ -107,11 +108,12 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
   async function readIssue(id: string) {
     return db.select().from(issues).where(eq(issues.id, id)).then(rows => rows[0]!);
   }
-  async function session(f: Awaited<ReturnType<typeof fixture>>, patch: Partial<typeof agentTaskSessions.$inferInsert> = {}) {
-    return db.insert(agentTaskSessions).values({
+  async function session(f: Awaited<ReturnType<typeof fixture>>, patch: Partial<typeof agentTaskSessions.$inferInsert> = {}, bypassFence = false) {
+    const insert = (runner: Db) => runner.insert(agentTaskSessions).values({
       companyId: f.company.id, agentId: f.agent.id, adapterType: f.agent.adapterType, taskKey: f.issue.id,
       goalDesiredState: "active", goalStatus: "active", goalRevision: 7, ...patch,
     }).returning().then(rows => rows[0]!);
+    return bypassFence ? withoutAgentSessionFence(db, insert) : insert(db);
   }
   function enableTimer(deps: ReturnType<typeof callbacks>) {
     deps.parseHeartbeatPolicy.mockReturnValue({ ...timerPolicy, enabled: true });
@@ -427,7 +429,7 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
   it("excludes goals after reassignment or with a mismatched company binding", async () => {
     const f = await fixture();
     const [other] = await db.insert(companies).values({ name: "Other company", issuePrefix: "OTH" }).returning();
-    const active = await session(f, { companyId: other!.id });
+    const active = await session(f, { companyId: other!.id }, true);
     expect(await f.scheduler.recoverActiveSessionGoals()).toEqual({ scanned: 0, enqueued: 0 });
     await db.update(agentTaskSessions).set({ companyId: f.company.id }).where(eq(agentTaskSessions.id, active.id));
     await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issue.id));

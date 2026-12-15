@@ -41,6 +41,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.ts";
 import { parseWakePayloadFromMessage } from "./helpers/wake-message.ts";
+import { withoutAgentSessionFence } from "./helpers/without-agent-session-fence.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported
@@ -3299,7 +3300,7 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
       executionRunId: runId,
     });
     const wakeId = randomUUID();
-    await db.insert(agentWakeupRequests).values({
+    await withoutAgentSessionFence(db, (tx) => tx.insert(agentWakeupRequests).values({
       id: wakeId,
       companyId,
       agentId: crossCompanyAgentId,
@@ -3309,7 +3310,7 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
       requestedByActorType: "system",
       requestedByActorId: "test",
       payload: { issueId },
-    });
+    }));
 
     // A plain legacy cancel now stops promotion early for board reconciliation
     // (see legacyExecutionNeedsReconciliation in legacy-execution-recovery.ts).

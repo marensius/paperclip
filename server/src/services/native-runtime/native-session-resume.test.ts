@@ -34,6 +34,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "../../__tests__/helpers/without-agent-session-fence.js";
 import {
   canonicalNativeRuntimeContextDigest,
   buildNativeModelEnvelope,
@@ -1107,7 +1108,7 @@ const recoveryFakeCodex = resolve(
         };
         const bootstrapId = randomUUID();
         const futureId = randomUUID();
-        await db.insert(heartbeatRuns).values([
+        await withoutAgentSessionFence(db, (tx) => tx.insert(heartbeatRuns).values([
           source,
           { ...unused, id: bootstrapId, createdAt: at(2) },
           {
@@ -1149,7 +1150,7 @@ const recoveryFakeCodex = resolve(
             id: futureId,
             createdAt: at(11),
           },
-        ]);
+        ]));
         const selection = {
           companyId,
           agentId,
