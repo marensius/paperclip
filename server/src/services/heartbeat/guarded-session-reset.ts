@@ -179,10 +179,15 @@ async function assertVersionConvergence(tx: Transaction) {
 async function expireAtBoundary(
   tx: Transaction,
   committedAt: Date,
+  now?: () => Date,
 ): Promise<boolean> {
-  const rows = await tx.execute<{ expired: boolean }>(
-    sql`select paperclip_fence.result_is_expired(${committedAt.toISOString()}, statement_timestamp()) as expired`,
-  );
+  const rows = now
+    ? await tx.execute<{ expired: boolean }>(
+      sql`select paperclip_fence.result_is_expired(${committedAt.toISOString()}, ${now().toISOString()}::timestamptz) as expired`,
+    )
+    : await tx.execute<{ expired: boolean }>(
+      sql`select paperclip_fence.result_is_expired(${committedAt.toISOString()}, statement_timestamp()) as expired`,
+    );
   return rows[0]?.expired === true;
 }
 
@@ -434,7 +439,7 @@ export function createGuardedSessionResetService(
               state: "indeterminate",
             });
           }
-          if (await expireAtBoundary(tx, existing.committedAt)) {
+          if (await expireAtBoundary(tx, existing.committedAt, options.now)) {
             failure(409, "idempotency_result_expired", "The stored result is expired; reconcile by request id.", {
               state: "indeterminate",
               committedAt: resultClock(existing.committedAt),

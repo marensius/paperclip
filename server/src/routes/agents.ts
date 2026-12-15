@@ -551,6 +551,7 @@ export function agentRoutes(
      * this option from the server bootstrap.
      */
     guardedSessionResetFencedDb?: Db;
+    guardedSessionResetNow?: () => Date;
   } = {},
 ) {
   // Legacy hardcoded maps — used as fallback when adapter module does not
@@ -783,6 +784,7 @@ export function agentRoutes(
   const runRedactions = createRunSecretRedactionRegistry(db);
   const guardedSessionReset = createGuardedSessionResetService(db, {
     fencedDb: options.guardedSessionResetFencedDb,
+    now: options.guardedSessionResetNow,
   });
   const heartbeat = heartbeatService(db, {
     pluginWorkerManager: options.pluginWorkerManager,
