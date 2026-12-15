@@ -400,12 +400,31 @@ describePostgres("guarded S1 batch session reset", () => {
       .rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(fencedDb.execute(sql`truncate table agent_task_sessions`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(adminDb.transaction(async (tx) => {
+      await tx.execute(sql`set local role paperclip_fence_owner`);
+      await tx.execute(sql`truncate table agent_runtime_state`);
+    })).rejects.toMatchObject({ cause: { code: "PC003" } });
 
     const privilegeRows = await adminDb.execute<{ table_name: string; role_name: string; privilege: boolean }>(sql`
       select table_name, 'paperclip_app' as role_name, has_table_privilege('paperclip_app', table_name, 'TRUNCATE') as privilege
       from unnest(array['agent_task_sessions','agent_runtime_state','heartbeat_runs','agent_wakeup_requests']) as table_name
     `);
     expect(privilegeRows.every((row) => row.privilege === false)).toBe(true);
+  });
+
+  it("does not let a cross-company row bypass the enforced fence", async () => {
+    const otherCompanyId = randomUUID();
+    await adminDb.insert(companies).values({
+      id: otherCompanyId,
+      name: "Other company",
+      issuePrefix: `X${otherCompanyId.slice(0, 8).toUpperCase()}`,
+    });
+    await expect(adminDb.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId: otherCompanyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      status: "queued",
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
   });
 
   it("permits the controlled terminal finalizer and rejects a non-terminal target", async () => {

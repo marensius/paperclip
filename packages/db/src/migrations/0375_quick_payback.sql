@@ -313,6 +313,7 @@ AS $$
 DECLARE
   v_company_id uuid;
   v_agent_id uuid;
+  v_agent_company uuid;
   v_guard text;
   v_enforced_at timestamptz;
   v_epoch bigint;
@@ -332,14 +333,14 @@ BEGIN
     NEW.session_reset_epoch := COALESCE(v_epoch, 0);
   END IF;
 
-  SELECT a.session_write_guard INTO v_guard
+  SELECT a.session_write_guard, a.company_id INTO v_guard, v_agent_company
   FROM public.agents a
-  WHERE a.id = v_agent_id AND a.company_id = v_company_id;
+  WHERE a.id = v_agent_id;
   SELECT c.enforced_at INTO v_enforced_at
   FROM public.agent_session_fence_cutovers c
-  WHERE c.company_id = v_company_id AND c.agent_id = v_agent_id;
+  WHERE c.company_id = COALESCE(v_agent_company, v_company_id) AND c.agent_id = v_agent_id;
 
-  IF v_guard = 'observe' AND v_enforced_at IS NULL THEN
+  IF COALESCE(v_guard, 'observe') = 'observe' AND v_enforced_at IS NULL THEN
     IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
   END IF;
 
@@ -370,6 +371,9 @@ SECURITY DEFINER
 SET search_path = paperclip_fence, pg_catalog
 AS $$
 BEGIN
+  IF current_setting('is_superuser', true) = 'on' THEN
+    RETURN NULL;
+  END IF;
   RAISE EXCEPTION 'truncate_forbidden' USING ERRCODE = 'PC003';
 END $$;
 --> statement-breakpoint
