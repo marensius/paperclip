@@ -1,3 +1,5 @@
+import { configureSharedFencedParticipantPool, createFencedParticipantPool, ensureFencedParticipantAwareDb } from "./services/fenced-participant-pool.js";
+import { startApplicationInstanceHeartbeat } from "./services/application-instance-heartbeat.js";
 import { installStdoutEpipeGuard } from "./stdout-epipe-guard.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
@@ -674,13 +676,17 @@ async function startServerWithDatabaseTeardown(
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
+  const rawRuntimeDb = db;
   const closeDatabaseClients = async () => {
     setSentryRunLinkResolver(null);
-    const clients = pluginMigrationDb === db ? [db] : [db, pluginMigrationDb];
-    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5)]);
+    const clients = pluginMigrationDb === rawRuntimeDb ? [rawRuntimeDb] : [rawRuntimeDb, pluginMigrationDb];
+    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(rawRuntimeDb, 5)]);
   };
   startupDatabase.close = closeDatabaseClients;
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
+  const configuredFencedParticipantPool = createFencedParticipantPool();
+  if (configuredFencedParticipantPool) configureSharedFencedParticipantPool(configuredFencedParticipantPool);
+  db = ensureFencedParticipantAwareDb(db);
   
   // A claimed warm-pool stack may restart while its provider environment still
   // names the pool host. Restore the signed, durable identity before Better
@@ -2004,6 +2010,14 @@ async function startServerWithDatabaseTeardown(
     throw err;
   }
 
+  let applicationInstanceHeartbeat: ReturnType<typeof startApplicationInstanceHeartbeat> | null = null;
+  try {
+    applicationInstanceHeartbeat = startApplicationInstanceHeartbeat(db, {
+      instanceId: process.env.PAPERCLIP_INSTANCE_ID?.trim() || process.env.HOSTNAME?.trim() || undefined,
+    });
+  } catch (err) {
+    logger.error({ err }, "application instance heartbeat is not running; version convergence will fail closed");
+  }
   markIdleStartupComplete({ scheduledBackups: config.databaseBackupEnabled });
   setStartupRecoveryPhase("ready");
   logger.info(`Server startup recovery complete on ${config.host}:${listenPort}`);
@@ -2062,6 +2076,7 @@ async function startServerWithDatabaseTeardown(
   ) => {
     await systemdNotify(["--stopping", `--status=Stopping after ${signal}`]);
     heartbeatSchedulerStopped = true;
+    await applicationInstanceHeartbeat?.stop().catch(() => undefined);
     clearInterval(skillVersionRetentionInterval);
     clearTimeout(skillVersionRetentionStartup);
     clearTimeout(skillVersionRetentionContinuation);

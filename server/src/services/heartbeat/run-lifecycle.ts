@@ -55,6 +55,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { fencedTransaction, isRunEpochStale } from "../fenced-participant-pool.js";
 import {
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
   type HeartbeatRunStatusPhase,
@@ -565,7 +566,7 @@ export async function persistHeartbeatRunProcessMetadata(
     () => null,
   );
   const startedAt = new Date(observedStartedAt ?? meta.startedAt);
-  return db.transaction(async tx => {
+  return fencedTransaction(db, { runId }, async tx => {
     const run = await tx
       .update(heartbeatRuns)
       .set({
@@ -1011,15 +1012,21 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return recordHeartbeatRunRuntimeProgress(currentRun, update, issueId);
   }
 
-  async function writeRunStatus<T>(status: string, companyId: string | undefined, write: (tx: Db) => Promise<T>) {
+  async function writeRunStatus<T>(
+    status: string,
+    companyId: string | undefined,
+    agentId: string | undefined,
+    write: (tx: Db) => Promise<T>,
+  ) {
     // Register on the outer transaction before the terminal write. An unknown
     // commit cannot strand newly-actionable accounting after the live event.
-    return db.transaction(async transaction => {
-      const tx = transaction as unknown as Db;
+    const run = async (tx: Db) => {
       if (isHeartbeatRunTerminalStatus(status)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
       await notifyExecutionRunWork(tx);
       return write(tx);
-    });
+    };
+    if (!companyId || !agentId) return db.transaction(async transaction => run(transaction as unknown as Db));
+    return fencedTransaction(db, { companyId, agentId }, async (tx) => run(tx));
   }
 
   async function setRunStatus(
@@ -1062,7 +1069,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         },
       };
     }
-    const updated = await writeRunStatus(status, previousStatus?.companyId, writer =>
+    const updated = await writeRunStatus(status, previousStatus?.companyId, previousStatus?.agentId, writer =>
       previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
         ? terminalizeLegacyExecution({
             db: writer,
@@ -1158,7 +1165,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         },
       };
     }
-    const updated = await writeRunStatus(status, previousStatus?.companyId, writer =>
+    const updated = await writeRunStatus(status, previousStatus?.companyId, previousStatus?.agentId, writer =>
       previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
         ? terminalizeLegacyExecution({
             db: writer,
@@ -1386,12 +1393,20 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
   ) {
     if (!wakeupRequestId) return;
-    await db
-      .update(agentWakeupRequests)
-      .set({ status, ...patch, updatedAt: new Date() })
-      // Reassignment revokes requests transactionally. Late execution settlement
-      // must not turn a revoked request back into authority for a later retry.
-      .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+    const [wake] = await db
+      .select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId })
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, wakeupRequestId))
+      .limit(1);
+    if (!wake) return;
+    await fencedTransaction(db, { companyId: wake.companyId, agentId: wake.agentId }, async (tx) => {
+      await tx
+        .update(agentWakeupRequests)
+        .set({ status, ...patch, updatedAt: new Date() })
+        // Reassignment revokes requests transactionally. Late execution settlement
+        // must not turn a revoked request back into authority for a later retry.
+        .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+    });
   }
 
   async function addContinuationExhaustedCommentOnce(input: {
@@ -2366,7 +2381,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     );
     const now = new Date();
 
-    const retryRun = await db.transaction(async (tx) => {
+    const retryRun = await fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx, fence) => {
       await tx.execute(
         sql`select id from issues where company_id = ${run.companyId} and execution_run_id = ${run.id} for update`,
       );
@@ -2423,6 +2438,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           sessionIdBefore: sessionBefore,
           retryOfRunId: run.id,
           issueCommentStatus: "not_applicable",
+          sessionResetEpoch: fence.sessionResetEpoch,
           updatedAt: now,
         })
         .returning()
@@ -2987,18 +3003,20 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     normalizedUsage?: UsageTotals | null,
   ) {
     await ensureRuntimeState(agent);
-    await db
-      .update(agentRuntimeState)
-      .set({
-        adapterType: agent.adapterType,
-        sessionId: session.legacySessionId,
-        lastRunId: run.id,
-        lastRunStatus: run.status,
-        lastError: run.error ?? null,
-        updatedAt: new Date(),
-      })
-      .where(eq(agentRuntimeState.agentId, agent.id));
-
+    await fencedTransaction(db, { companyId: agent.companyId, agentId: agent.id }, async (tx, fence) => {
+      if (isRunEpochStale(run.sessionResetEpoch, fence)) return;
+      await tx
+        .update(agentRuntimeState)
+        .set({
+          adapterType: agent.adapterType,
+          sessionId: session.legacySessionId,
+          lastRunId: run.id,
+          lastRunStatus: run.status,
+          lastError: run.error ?? null,
+          updatedAt: new Date(),
+        })
+        .where(eq(agentRuntimeState.agentId, agent.id));
+    });
   }
 
   return {

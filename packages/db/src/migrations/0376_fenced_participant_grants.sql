@@ -1,0 +1,120 @@
+-- MAR-1667 / MAR-1208 B5+B6: least-privilege grants for the fenced participant
+-- pool and the application_instances heartbeat writer.
+--
+-- 0375 remains the applied schema/trigger migration and is not modified or
+-- replayed here. This migration only grants privileges to existing roles.
+--
+-- Inventory (table -> verbs a fenced participant transaction needs):
+--   application_instances (heartbeat writer, paperclip_app) -> SELECT, INSERT, UPDATE
+--   heartbeat_run_events (queue/session/recovery transactions) -> SELECT, INSERT
+--   issue_recovery_actions (recovery/native status transactions) -> SELECT, INSERT, UPDATE
+--   issue_comments (conversation/claim transactions) -> SELECT, INSERT, UPDATE
+--   issue_thread_interactions (conversation/status transactions) -> SELECT, INSERT, UPDATE
+--   issue_tree_holds (conversation reset transaction) -> SELECT, UPDATE
+--   native_run_finalizations (native status/replacement/release transactions) -> SELECT, INSERT, UPDATE
+--   native_run_results (native status transactions) -> SELECT, INSERT, UPDATE
+--   status_decisions (native status decision transaction) -> SELECT, INSERT, UPDATE
+--   status_decision_effects (native status decision transaction) -> SELECT, INSERT, UPDATE
+--   agent_session_goal_actions (runner goal ingestion/actions) -> SELECT, INSERT, UPDATE
+--   execution_workspaces (scheduled retry transaction) -> SELECT, UPDATE
+--   agent purge fenced pre-delete -> DELETE on heartbeat_run_events, activity_log,
+--   issue_execution_decisions, issue_comments (protected tables already granted)
+--   public tables read by participant helpers -> SELECT (credential/secret
+--   and plugin private tables explicitly revoked below); write verbs listed
+--   per table/column below.
+--   issues (participant claim/retry/conversation transitions) -> SELECT (0375) + column UPDATE below
+--   agents (timer/queue/conversation/deletion bookkeeping) -> SELECT (0375) + column UPDATE below
+--   companies (accounting/run-dispatch transaction locks) -> SELECT (0375) + UPDATE(id) for lock
+
+-- B5: application_instances heartbeat writer. The application runtime role
+-- needs only SELECT/INSERT/UPDATE; no DELETE and no role escalation.
+GRANT SELECT, INSERT, UPDATE ON public.application_instances TO paperclip_app;--> statement-breakpoint
+
+-- B6: fenced participant transactions execute existing read helpers across
+-- public state (issue context, authorization, budgets, wake queue). Read access
+-- is therefore granted across public while credential/secret tables stay
+-- private; all write privileges remain explicit per table/column below.
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO paperclip_fenced;--> statement-breakpoint
+DO $$
+DECLARE
+  v_table text;
+BEGIN
+  FOREACH v_table IN ARRAY ARRAY[
+    'company_secrets',
+    'company_secret_versions',
+    'company_secret_bindings',
+    'company_secret_proposals',
+    'company_secret_provider_configs',
+    'secret_access_events',
+    'user_secret_definitions',
+    'user_secret_declarations',
+    'plugin_config',
+    'plugin_database',
+    'plugin_entities',
+    'plugin_jobs',
+    'plugin_logs',
+    'plugin_state',
+    'plugin_webhooks',
+    'instance_settings'
+  ] LOOP
+    IF to_regclass(format('public.%I', v_table)) IS NOT NULL THEN
+      EXECUTE format('REVOKE SELECT ON public.%I FROM paperclip_fenced', v_table);
+    END IF;
+  END LOOP;
+END $$;--> statement-breakpoint
+
+-- Inventory bookkeeping tables written inside a fenced participant transaction.
+GRANT INSERT ON public.heartbeat_run_events TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.issue_recovery_actions TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.issue_comments TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.issue_thread_interactions TO paperclip_fenced;--> statement-breakpoint
+GRANT UPDATE ON public.issue_tree_holds TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.native_run_finalizations TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.native_run_results TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.status_decisions TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.status_decision_effects TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT, UPDATE ON public.agent_session_goal_actions TO paperclip_fenced;--> statement-breakpoint
+GRANT UPDATE ON public.execution_workspaces TO paperclip_fenced;--> statement-breakpoint
+
+-- S6 agent purge transaction deletes dependency rows under the agent fence.
+GRANT DELETE ON
+  public.heartbeat_run_events,
+  public.activity_log,
+  public.issue_execution_decisions,
+  public.issue_comments
+TO paperclip_fenced;--> statement-breakpoint
+
+-- Column-level UPDATE grants for issue claims, retries, conversation resets,
+-- and lifecycle/status transitions touched by fenced participant transactions.
+GRANT UPDATE (
+  execution_run_id,
+  execution_agent_name_key,
+  execution_locked_at,
+  checkout_run_id,
+  status,
+  execution_state,
+  conversation_boundary_comment_id,
+  conversation_session_generation,
+  conversation_state,
+  cancelled_at,
+  completed_at,
+  status_version,
+  unblock_descriptor,
+  execution_workspace_id,
+  execution_workspace_preference,
+  assignee_agent_id,
+  created_by_agent_id,
+  updated_at
+) ON public.issues TO paperclip_fenced;--> statement-breakpoint
+
+-- Agent bookkeeping updated by admission/claim/deletion transactions. The
+-- 0375 guard columns (session_write_guard, session_reset_epoch) stay outside
+-- this list: only the fence/cutover functions may change those.
+GRANT UPDATE (
+  last_heartbeat_at,
+  updated_at,
+  reports_to
+) ON public.agents TO paperclip_fenced;--> statement-breakpoint
+
+-- Run-dispatch accounting transactions lock the company row before run locks.
+GRANT UPDATE (id) ON public.companies TO paperclip_fenced;

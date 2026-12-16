@@ -1,3 +1,4 @@
+import { fencedTransaction } from "./fenced-participant-pool.js";
 import { and, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
@@ -76,7 +77,7 @@ export async function retainBacklogHumanAssignment(
   actor: { actorType: string; actorId: string },
 ) {
   if (actor.actorType !== "user" || !actor.actorId.trim() || issue.status !== "backlog" || !issue.assigneeAgentId) return;
-  await db.transaction(async (tx) => {
+  await fencedTransaction(db, { companyId: issue.companyId, agentId: issue.assigneeAgentId }, async (tx) => {
     // An assignment that changed (even A -> B -> A) before this callback cannot
     // revive stale direction. Reassignment and this receipt share the issue lock.
     const [current] = await tx.select({ id: issues.id }).from(issues).where(and(

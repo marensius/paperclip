@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../fenced-participant-pool.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { logger } from "../../middleware/logger.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -239,7 +240,7 @@ export async function reconcileSafeNativeReplacements(
       if (!decision.allowed) {
         // Lack of containment can be temporary; do not prevent the next proof.
         if (decision.cause === "provider_ownership_unverified") continue;
-        await db.transaction(async (tx) => {
+        await fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx) => {
           await tx.execute(
             sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
           );
@@ -303,7 +304,7 @@ export async function reconcileSafeNativeReplacements(
         });
         continue;
       }
-      const created = await db.transaction(async (tx) => {
+      const created = await fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx, fence) => {
         await tx.execute(
           sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
         );
@@ -420,6 +421,7 @@ export async function reconcileSafeNativeReplacements(
           responsibleUserId: run.responsibleUserId,
           contextSnapshot: context,
           retryOfRunId: run.id,
+          sessionResetEpoch: fence.sessionResetEpoch,
           scheduledRetryAt: dueAt,
           scheduledRetryAttempt: current.attempt,
           scheduledRetryReason: NATIVE_SAFE_REPLACEMENT_REASON,

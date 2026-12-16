@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../fenced-participant-pool.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
 import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
@@ -2680,7 +2681,7 @@ export function recoveryService(
 
     const now = new Date();
     const retryAt = readProviderQuotaRetryAt(input.latestRun, now);
-    return database.transaction(async (tx) => {
+    return fencedTransaction(database as Db, { companyId: input.issue.companyId, agentId: input.agentId }, async (tx, fence) => {
       const wakeup = await tx
         .insert(agentWakeupRequests)
         .values({
@@ -2717,6 +2718,7 @@ export function recoveryService(
           triggerDetail: "system",
           status: "scheduled_retry",
           wakeupRequestId: wakeup.id,
+          sessionResetEpoch: fence.sessionResetEpoch,
           retryOfRunId: input.latestRun?.id ?? null,
           scheduledRetryAt: retryAt,
           scheduledRetryAttempt: 1,
@@ -3277,7 +3279,7 @@ export function recoveryService(
           scheduledRun = enqueuedRun ?? (await findScheduledRun());
           created = Boolean(enqueuedRun);
         } else {
-          scheduledRun = await db.transaction(async (tx) => {
+          scheduledRun = await fencedTransaction(db, { companyId: input.issue.companyId, agentId }, async (tx, fence) => {
             const wakeup = await tx
               .insert(agentWakeupRequests)
               .values({
@@ -3314,6 +3316,7 @@ export function recoveryService(
                 triggerDetail: "system",
                 status: "scheduled_retry",
                 wakeupRequestId: wakeup.id,
+                sessionResetEpoch: fence.sessionResetEpoch,
                 retryOfRunId: input.latestRun?.id ?? null,
                 scheduledRetryAt: retryAt,
                 scheduledRetryAttempt: input.attempt,

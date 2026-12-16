@@ -1,3 +1,4 @@
+import { fencedTransaction } from "./fenced-participant-pool.js";
 import { and, eq, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, activityLog,
   budgetReservations, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
@@ -33,7 +34,6 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
     .set({ assigneeAgentId: null, createdByAgentId: null })
     .where(or(eq(issues.assigneeAgentId, id), eq(issues.createdByAgentId, id)));
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
-  await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
   await tx.delete(activityLog).where(
     or(
       eq(activityLog.agentId, id),
@@ -42,13 +42,36 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   );
   await tx.delete(issueExecutionDecisions).where(eq(issueExecutionDecisions.actorAgentId, id));
   await tx.delete(issueComments).where(eq(issueComments.authorAgentId, id));
-  await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.agentId, id));
-  await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, id));
   await tx.delete(agentApiKeys).where(eq(agentApiKeys.agentId, id));
-  await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.agentId, id));
   await tx.delete(principalPermissionGrants).where(and(
     eq(principalPermissionGrants.companyId, companyId),
     eq(principalPermissionGrants.principalType, "agent"),
     eq(principalPermissionGrants.principalId, id),
   ));
+}
+
+
+/**
+ * S6: delete protected queue/session/runtime rows and their referencing
+ * audit/event rows under the agent fence before the ordinary app transaction
+ * removes the remaining agent metadata.
+ */
+export async function deleteAgentProtectedDependenciesFenced(
+  db: Db,
+  companyId: string,
+  agentId: string,
+): Promise<void> {
+  await fencedTransaction(db, { companyId, agentId }, async (tx) => {
+    await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, agentId));
+    await tx.delete(activityLog).where(or(
+      eq(activityLog.agentId, agentId),
+      sql`${activityLog.runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.agentId} = ${agentId})`,
+    ));
+    await tx.delete(issueExecutionDecisions).where(eq(issueExecutionDecisions.actorAgentId, agentId));
+    await tx.delete(issueComments).where(eq(issueComments.authorAgentId, agentId));
+    await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
+    await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+    await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.agentId, agentId));
+  });
 }

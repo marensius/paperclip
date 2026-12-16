@@ -1,3 +1,4 @@
+import { fencedTransaction } from "./fenced-participant-pool.js";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
@@ -58,11 +59,23 @@ export async function requestTaskRetry(input: {
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
     failedRunId: string; initiatedByUserId: string; retryIntentId?: string }) => Promise<{ actionId: string }>;
 }) {
-  return input.db.transaction(async tx => {
+  const [issueMeta] = await input.db.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1);
+  if (!issueMeta) throw notFound("Task not found");
+  const runTransaction = async <T>(fn: (tx: Db) => Promise<T>): Promise<T> => {
+    if (!issueMeta.assigneeAgentId) {
+      return input.db.transaction(async (tx) => fn(tx as unknown as Db));
+    }
+    return fencedTransaction(input.db, { companyId: input.companyId, agentId: issueMeta.assigneeAgentId }, async (tx) => fn(tx));
+  };
+  return runTransaction(async tx => {
     const db = tx as unknown as Db;
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
     if (!issue) throw notFound("Task not found");
+    if (issue.assigneeAgentId !== issueMeta.assigneeAgentId) {
+      throw conflict("Task assignment changed; retry the request.");
+    }
     await assertTaskRetryConversationAllowed(db, issue, input.actorId);
     const key = `task-retry:${input.idempotencyKey}`;
     const [sameRequest] = await tx.select().from(agentWakeupRequests).where(and(

@@ -1,4 +1,5 @@
 import { agents, type Db } from "@paperclipai/db";
+import { deleteAgentProtectedDependenciesFenced } from "../../../services/agent-deletion.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { conflict } from "../../../errors.js";
 import { agentRecordQueries } from "../../../lib/agent-records.js";
@@ -10,6 +11,7 @@ export async function purgeAgent(db: Db, effects: LifecycleEffects, id: string) 
   const { getById, normalizeAgentRow } = agentRecordQueries(db);
   const existing = await getById(id);
   if (!existing) return null;
+  await deleteAgentProtectedDependenciesFenced(db, existing.companyId, id);
   return effects.transaction(db, existing.companyId, async tx => {
     const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
     if (!agent) return null;

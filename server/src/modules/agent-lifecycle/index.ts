@@ -5,6 +5,7 @@ import type { Db } from "@paperclipai/db";
 import type { LifecycleEffects } from "./adapters/effects.js";
 export type { LifecycleEffects } from "./adapters/effects.js";
 import { updateAgentConfiguration } from "./adapters/configuration.js";
+import { clearAgentExecutionStateForConfiguration } from "../../services/agent-configuration.js";
 import type { AgentConfigurationPatch, UpdateAgentOptions } from "../../lib/agent-records.js";
 import { purgeAgent } from "./adapters/deletion.js";
 import { agentRecords } from "./adapters/records.js";
@@ -78,6 +79,9 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       if (!existing) return null;
       const agent = await effects.transaction(db, existing.companyId, (tx, publications) =>
         updateAgentConfiguration(tx, effects, id, data, options, publications));
+      if (agent) {
+        await clearAgentExecutionStateForConfiguration(db, existing as never, agent as never);
+      }
       scheduleAgentLifecycle(db, id);
       return agent;
     },
@@ -89,6 +93,9 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
         await createLifecycleStore(tx, effects).change(id, command, { reason: command === "resume" ? "user" : "manual" });
         return agentRecords(tx, effects).getById(id);
       });
+      if (agent) {
+        await clearAgentExecutionStateForConfiguration(db, existing as never, agent as never);
+      }
       scheduleAgentLifecycle(db, id);
       return agent;
     },

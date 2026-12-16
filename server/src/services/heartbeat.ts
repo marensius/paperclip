@@ -1,3 +1,4 @@
+import { ensureFencedParticipantAwareDb } from "./fenced-participant-pool.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
@@ -802,9 +803,10 @@ export function resolveHeartbeatSchedulingSuppression(
 }
 
 export function heartbeatService(
-  db: Db,
+  rawDb: Db,
   options: HeartbeatServiceOptions = {},
 ) {
+  const db = ensureFencedParticipantAwareDb(rawDb);
   const { finalizeAgentStatus } = createHeartbeatAgentStatus(db);
   const {
     getAgent,

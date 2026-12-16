@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../fenced-participant-pool.js";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -262,8 +263,17 @@ export function nativeHarnessBackupExpirationService(
     const identity = await readSessionIdentity(root);
     if (!identity) return skip("identity_unknown");
 
-    const decision = await db.transaction(async (tx) => {
-      const blocker = await sessionRetentionBlocker(tx, {
+    const [ownerMeta] = await db
+      .select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, identity.runId))
+      .limit(1);
+    const runExpirationTransaction = async <T>(fn: (tx: Db) => Promise<T>): Promise<T> => {
+      if (!ownerMeta) return db.transaction(async (tx) => fn(tx as unknown as Db));
+      return fencedTransaction(db, { companyId: ownerMeta.companyId, agentId: ownerMeta.agentId }, async (tx) => fn(tx));
+    };
+    const decision = await runExpirationTransaction(async (tx) => {
+      const blocker = await sessionRetentionBlocker(tx as never, {
         scopeDigest,
         identity,
         closedBefore: options.closedBefore,

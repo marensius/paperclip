@@ -1518,4 +1518,26 @@ describePostgres("guarded S1 batch session reset", () => {
     const [wake] = await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
     expect(wake.status).toBe("completed");
   });
+
+  it("ignores stale application instance heartbeats older than 60 seconds during version convergence", async () => {
+    await adminDb.update(applicationInstances).set({ lastSeenAt: new Date(Date.now() - 61_000) });
+    await adminDb.insert(applicationInstances).values({
+      instanceId: `stale-old-${randomUUID()}`,
+      buildCommit: "old-build-commit",
+      fenceSupport: false,
+      lastSeenAt: new Date(Date.now() - 120_000),
+    });
+    await resetAndExpectFailure(inputForFixture(fixture), 409, "precondition_cutover_not_enforced");
+    const sessions = await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(sessions).toHaveLength(10);
+    const [agent] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(agent.sessionResetEpoch).toBe(fixture.epoch);
+  });
+
+  it("rejects a fresh application instance that does not report fence support", async () => {
+    await adminDb.update(applicationInstances).set({ fenceSupport: false });
+    await resetAndExpectFailure(inputForFixture(fixture), 409, "precondition_cutover_not_enforced");
+    const sessions = await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(sessions).toHaveLength(10);
+  });
 });

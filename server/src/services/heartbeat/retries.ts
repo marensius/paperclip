@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../fenced-participant-pool.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
 import {
@@ -705,8 +706,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           details: Record<string, unknown>;
         };
 
-    const scheduleResult = await db.transaction(
-      async (tx): Promise<ScheduledRetryTransactionResult> => {
+    const scheduleResult = await fencedTransaction(
+      db,
+      { companyId: run.companyId, agentId: run.agentId },
+      async (tx, fence): Promise<ScheduledRetryTransactionResult> => {
         // All automatic failure paths share the same predecessor claim. A
         // duplicate monitor, restart sweep or wake must reuse its successor.
         if (
@@ -1061,6 +1064,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             scheduledRetryAt: schedule.dueAt,
             scheduledRetryAttempt: schedule.attempt,
             scheduledRetryReason: retryReason,
+            sessionResetEpoch: fence.sessionResetEpoch,
             continuationAttempt: readContinuationAttempt(
               retryContextSnapshot.livenessContinuationAttempt,
             ),
@@ -1745,7 +1749,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       retryNowRequestedByActorId: input.actor?.actorId ?? null,
     };
 
-    const updated = await db.transaction(async (tx) => {
+    const updated = await fencedTransaction(
+      db,
+      { companyId: scheduled.run.companyId, agentId: scheduled.run.agentId },
+      async (tx) => {
       const row = await tx
         .update(heartbeatRuns)
         .set({

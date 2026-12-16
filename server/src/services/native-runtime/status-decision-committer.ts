@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../fenced-participant-pool.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { readNativeMonitorDelivery, type NativeMonitorDelivery } from "./native-monitor-delivery.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
@@ -75,7 +76,7 @@ export async function dispatchPendingNativeStatusEffects(input: {
   decisionId: string;
   runId: string;
 }) {
-  return input.db.transaction(async (tx) => {
+  return fencedTransaction(input.db, { runId: input.runId }, async (tx) => {
     const coordinator = await tx
       .select({
         decisionId: nativeRunFinalizations.decisionId,
@@ -1583,7 +1584,7 @@ export async function commitNativeStatusDecision(input: {
   }
   const publications: ActivityPublication[] = [];
   const terminalRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
-  const committed = await input.db.transaction(async (tx) => {
+  const committed = await fencedTransaction(input.db, { runId: input.runId }, async (tx) => {
     const coordinator = await tx
       .select()
       .from(nativeRunFinalizations)

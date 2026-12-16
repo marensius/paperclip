@@ -47,6 +47,7 @@ import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { fencedTransaction } from "../services/fenced-participant-pool.js";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import {
@@ -16384,7 +16385,17 @@ export function issueRoutes(
         }
       }
       const actor = getActorInfo(req);
-      const runToInterrupt = await db.transaction(async (tx) => {
+      const [interruptWakeMeta] = await db
+        .select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId })
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.id, req.body.queueId),
+          eq(agentWakeupRequests.companyId, issue.companyId),
+        ))
+        .limit(1);
+      const interruptFenceTarget = interruptWakeMeta
+        ?? (issue.assigneeAgentId ? { companyId: issue.companyId, agentId: issue.assigneeAgentId } : null);
+      const runInterruptTransaction = async (tx: IssueQueueTx) => {
         const locked = await lockQueuedCommentState({
           tx, issue, actor, queueId: req.body.queueId, targetRunId: req.body.targetRunId ?? undefined,
           allowStoppedTarget: true,
@@ -16412,7 +16423,10 @@ export function issueRoutes(
           updatedAt: new Date(),
         }).where(eq(agentWakeupRequests.id, locked.wake.id));
         return locked.activeRun?.status === "running" ? locked.activeRun.id : null;
-      });
+      };
+      const runToInterrupt = await (interruptFenceTarget
+        ? fencedTransaction(db, interruptFenceTarget, async (tx) => runInterruptTransaction(tx as unknown as IssueQueueTx))
+        : db.transaction(async (tx) => runInterruptTransaction(tx as unknown as IssueQueueTx)));
       // Never hold the issue lock while joining the adapter. Queue edits and
       // discards stay authoritative until the dispatcher claims the successor.
       const options = operatorInterruptCancelOptions({ issueId: issue.id, actor });
@@ -16472,7 +16486,14 @@ export function issueRoutes(
       let duplicate = false;
       let queue: IssueQueuedCommentQueue;
       try {
-        queue = await db.transaction(async (tx) => {
+        const [steerWakeMeta] = await db
+          .select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId })
+          .from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.id, req.body.queueId), eq(agentWakeupRequests.companyId, issue.companyId)))
+          .limit(1);
+        const steerFenceTarget = steerWakeMeta
+          ?? (issue.assigneeAgentId ? { companyId: issue.companyId, agentId: issue.assigneeAgentId } : null);
+        const runSteerTransaction = async (tx: IssueQueueTx) => {
           // A client can lose the successful response after the final queued
           // message cancels its wake. Lock the original queue and target run
           // first so that the persisted acknowledgement remains a durable
@@ -16682,7 +16703,10 @@ export function issueRoutes(
               ? { wake: nextWake, state: "deferred", queueRun: null }
               : null,
           });
-        });
+        };
+        queue = await (steerFenceTarget
+          ? fencedTransaction(db, steerFenceTarget, async (tx) => runSteerTransaction(tx as unknown as IssueQueueTx))
+          : db.transaction(async (tx) => runSteerTransaction(tx as unknown as IssueQueueTx)));
       } catch (error) {
         const uncertain =
           steeringDeliveryAttempted &&

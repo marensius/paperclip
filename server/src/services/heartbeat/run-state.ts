@@ -52,6 +52,7 @@ import {
 import { isUuidLike } from "@paperclipai/shared";
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, HEARTBEAT_RUN_LIST_MAX_LIMIT } from "@paperclipai/shared";
 import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
+import { fencedTransaction, isRunEpochStale } from "../fenced-participant-pool.js";
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
   "execution_review_participant_recovery";
@@ -1538,10 +1539,13 @@ export function createHeartbeatRunState(db: Db) {
     lastRunId: string | null;
     lastError: string | null;
   }) {
-    return db.transaction(async (tx) => {
+    return fencedTransaction(db, { companyId: input.companyId, agentId: input.agentId }, async (tx, fence) => {
       const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
+      const [run] = input.lastRunId
+        ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId))
+        : [];
+      if (run && isRunEpochStale(run.sessionResetEpoch, fence)) return null;
       if (isConversation(issue)) {
-        const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
     const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
@@ -1621,13 +1625,20 @@ export function createHeartbeatRunState(db: Db) {
       conditions.push(eq(agentTaskSessions.adapterType, opts.adapterType));
     }
 
-    return db.transaction(async (tx) => {
+    return fencedTransaction(db, { companyId, agentId }, async (tx, fence) => {
+      let conversationIssue: typeof issues.$inferSelect | null = null;
       if (opts?.taskKey && opts.expectedRunId) {
         const [issue] = await tx.select().from(issues).where(sql`${issues.id}::text = ${opts.taskKey}`).for("update");
-        if (isConversation(issue)) {
-          const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, opts.expectedRunId));
-          if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return 0;
-        }
+        conversationIssue = issue ?? null;
+      }
+      if (opts?.expectedRunId) {
+        const [run] = await tx.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, opts.expectedRunId),
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.agentId, agentId),
+        ));
+        if (run && isRunEpochStale(run.sessionResetEpoch, fence)) return 0;
+        if (isConversation(conversationIssue) && (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== conversationIssue!.conversationSessionGeneration)) return 0;
       }
       return tx.delete(agentTaskSessions).where(and(...conditions)).returning().then((rows) => rows.length);
     });
