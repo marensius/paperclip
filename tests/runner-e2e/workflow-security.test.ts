@@ -3,6 +3,8 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
+// PR #13470 uses the code-owner-reviewed default branch for this first-party workflow.
+const ordinaryPrTrustedWorkflowRevision = "master";
 const fullStackTestNeeds =
   /needs:\s*\[\s*authorize,\s*target_lock,\s*catalog,\s*daytona_image,\s*build_runner_artifacts,\s*build_remote_provider_pack,?\s*\]/u;
 const buildRunnerNeeds =
@@ -31,43 +33,24 @@ describe("public repository paid workflow security", () => {
     expect(manual).toContain('docker logout ghcr.io');
   });
 
-  it("uses the reviewed vendored trusted PR workflow chain", async () => {
+  it("uses the reviewed master branch for the first-party trusted PR workflow", async () => {
     const ordinaryPrWorkflow = await readFile(
       path.join(repositoryRoot, ".github/workflows/pr.yml"),
       "utf8",
     );
     const trustedWorkflowCalls = [
       ...ordinaryPrWorkflow.matchAll(
-        /^\s+uses:\s+(\.\/\.github\/workflows\/pr-trusted\.yml)\s*$/gmu,
+        /^\s+uses:\s+(paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml)@([^\s#]+)$/gmu,
       ),
     ];
+
     expect(trustedWorkflowCalls).toHaveLength(1);
-    expect(ordinaryPrWorkflow).not.toMatch(
-      /paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@/,
+    expect(trustedWorkflowCalls[0]?.[1]).toBe(
+      "paperclipai/paperclip/.github/workflows/pr-trusted.yml",
     );
-
-    const trustedWorkflow = await readFile(
-      path.join(repositoryRoot, ".github/workflows/pr-trusted.yml"),
-      "utf8",
+    expect(trustedWorkflowCalls[0]?.[2]).toBe(
+      ordinaryPrTrustedWorkflowRevision,
     );
-    const gateCalls = [
-      ...trustedWorkflow.matchAll(
-        /^\s+uses:\s+(\.\/\.github\/workflows\/ci-routing\.yml)\s*$/gmu,
-      ),
-    ];
-    expect(gateCalls).toHaveLength(1);
-    expect(trustedWorkflow).not.toMatch(
-      /paperclipai\/paperclip\/\.github\/workflows\/ci-routing\.yml@/,
-    );
-
-    const routingWorkflow = await readFile(
-      path.join(repositoryRoot, ".github/workflows/ci-routing.yml"),
-      "utf8",
-    );
-    expect(routingWorkflow).toContain(
-      'TRUSTED_PROFILE_SHA="412914cfa78d5abefcc34d3eb8d4bb86e461caac"',
-    );
-    expect(routingWorkflow).not.toMatch(/\/git\/ref\/heads\/master/);
   });
 
   it("keeps pnpm bootstrap registry telemetry out of trusted workflow setup", async () => {

@@ -234,10 +234,10 @@ jobs:
             echo 'profile_ci=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Pin the authorization program and CODEOWNERS to the immutable
-          # reviewed trusted workflow release SHA; never resolve a moving branch.
-          TRUSTED_PROFILE_SHA="412914cfa78d5abefcc34d3eb8d4bb86e461caac"
-          if [[ ! "$TRUSTED_PROFILE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+          # Fetch only from canonical master, never the PR ref. Pin both the
+          # authorization program and CODEOWNERS to the same trusted revision.
+          if ! TRUSTED_PROFILE_SHA="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" ||
+             [[ ! "$TRUSTED_PROFILE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
              ! gh api -H 'Accept: application/vnd.github.raw+json' \
                "/repos/paperclipai/paperclip/contents/scripts/ci-profile/authorize.mjs?ref=$TRUSTED_PROFILE_SHA" \
                > "$RUNNER_TEMP/ci-profile-authorize.mjs"; then

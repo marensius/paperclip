@@ -14,7 +14,7 @@ permissions:
 jobs:
   ci:
     if: github.event.action != 'labeled' || github.event.label.name == 'profile-ci'
-    # Use the reviewed trusted workflow vendored in this repository. Its gate
-    # calls the local ci-routing workflow, which pins the CI authorization
-    # helper to the reviewed upstream release SHA instead of mutable @master.
-    uses: ./.github/workflows/pr-trusted.yml
+    # Pin the trusted upstream workflow to the upstream commit this fork is
+    # based on so floating @master changes cannot outrun the fork tree.
+    # Bump this SHA together with fork base syncs.
+    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@412914cfa78d5abefcc34d3eb8d4bb86e461caac
