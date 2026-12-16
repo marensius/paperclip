@@ -1052,6 +1052,52 @@ async function discoverMigrationTableSchema(sql: ReturnType<typeof postgres>): P
   return rows[0]?.schemaName ?? null;
 }
 
+export type DatabaseRoleAttributes = {
+  roleName: string;
+  rolsuper: boolean;
+  rolcreaterole: boolean;
+  rolcanlogin: boolean;
+  rolinherit: boolean;
+  canCreatePublic: boolean;
+};
+
+/**
+ * Read-only probe of the login role used by a connection string. Used to keep
+ * migrations on a dedicated migration-owner connection while the runtime
+ * connects as non-superuser paperclip_app.
+ */
+export async function inspectDatabaseRole(url: string): Promise<DatabaseRoleAttributes> {
+  const sql = createUtilitySql(url);
+  try {
+    const rows = await sql<{
+      role_name: string;
+      rolsuper: boolean;
+      rolcreaterole: boolean;
+      rolcanlogin: boolean;
+      rolinherit: boolean;
+      can_create_public: boolean;
+    }[]>`
+      select current_user::text as role_name,
+             r.rolsuper, r.rolcreaterole, r.rolcanlogin, r.rolinherit,
+             has_schema_privilege(current_user, 'public', 'CREATE') as can_create_public
+      from pg_roles r
+      where r.rolname = current_user
+    `;
+    const row = rows[0];
+    if (!row) throw new Error("Database role probe returned no rows.");
+    return {
+      roleName: row.role_name,
+      rolsuper: row.rolsuper === true,
+      rolcreaterole: row.rolcreaterole === true,
+      rolcanlogin: row.rolcanlogin === true,
+      rolinherit: row.rolinherit === true,
+      canCreatePublic: row.can_create_public === true,
+    };
+  } finally {
+    await sql.end();
+  }
+}
+
 export async function inspectMigrations(url: string): Promise<MigrationState> {
   const sql = createUtilitySql(url);
 

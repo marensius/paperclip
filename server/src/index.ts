@@ -1,5 +1,6 @@
 import { configureSharedFencedParticipantPool, createFencedParticipantPool, ensureFencedParticipantAwareDb } from "./services/fenced-participant-pool.js";
 import { startApplicationInstanceHeartbeat } from "./services/application-instance-heartbeat.js";
+import { resolveMigrationConnectionString } from "./services/database-migration-role.js";
 import { installStdoutEpipeGuard } from "./stdout-epipe-guard.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
@@ -457,7 +458,11 @@ async function startServerWithDatabaseTeardown(
     | { mode: "embedded-postgres"; dataDir: string; port: number };
   assertCloudDatabaseContract();
   if (config.databaseUrl) {
-    const migrationUrl = config.databaseMigrationUrl ?? config.databaseUrl;
+    const migrationDecision = await resolveMigrationConnectionString({
+      databaseUrl: config.databaseUrl,
+      databaseMigrationUrl: config.databaseMigrationUrl,
+    });
+    const migrationUrl = migrationDecision?.migrationUrl ?? config.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
   
     db = createDb(config.databaseUrl);

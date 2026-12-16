@@ -6,6 +6,8 @@
 --
 -- Inventory (table -> verbs a fenced participant transaction needs):
 --   application_instances (heartbeat writer, paperclip_app) -> SELECT, INSERT, UPDATE
+--   B4 runtime paperclip_app -> least-privilege DML on public app tables/sequences/functions,
+--   schema USAGE only, with all 0375 guard/private ACL restrictions re-asserted
 --   heartbeat_run_events (queue/session/recovery transactions) -> SELECT, INSERT
 --   issue_recovery_actions (recovery/native status transactions) -> SELECT, INSERT, UPDATE
 --   issue_comments (conversation/claim transactions) -> SELECT, INSERT, UPDATE
@@ -118,3 +120,56 @@ GRANT UPDATE (
 
 -- Run-dispatch accounting transactions lock the company row before run locks.
 GRANT UPDATE (id) ON public.companies TO paperclip_fenced;
+
+--> statement-breakpoint
+-- B4: least-privilege runtime grants for the non-superuser paperclip_app role.
+-- Grants are additive/idempotent statements applied by the reviewed migration
+-- pipeline. The runtime needs USAGE (not CREATE/ownership) on public, DML on
+-- application tables/sequences/functions, while every 0375 protection (guard
+-- columns, cutover/reset tables, application_instances, protected-table ACLs
+-- and the private paperclip_fence schema) is preserved below.
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;--> statement-breakpoint
+REVOKE CREATE ON SCHEMA public FROM paperclip_app;--> statement-breakpoint
+GRANT USAGE ON SCHEMA public TO paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO paperclip_app;--> statement-breakpoint
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO paperclip_app;--> statement-breakpoint
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO paperclip_app;--> statement-breakpoint
+REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
+
+-- Preserve 0375 revokes: fence control/reset tables and the private schema stay
+-- closed to the runtime role, and application_instances keeps no DELETE.
+REVOKE ALL ON public.agent_session_fence_cutovers, public.agent_session_reset_requests,
+  public.agent_session_reset_request_tombstones FROM PUBLIC, paperclip_app;--> statement-breakpoint
+REVOKE ALL ON public.application_instances FROM paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE ON public.application_instances TO paperclip_app;--> statement-breakpoint
+REVOKE ALL ON SCHEMA paperclip_fence FROM PUBLIC, paperclip_app;--> statement-breakpoint
+REVOKE ALL ON ALL TABLES IN SCHEMA paperclip_fence FROM PUBLIC, paperclip_app;--> statement-breakpoint
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA paperclip_fence FROM PUBLIC, paperclip_app;--> statement-breakpoint
+
+-- Preserve 0375 protected-table ACLs exactly (DML for the observe phase,
+-- triggers enforce the capability boundary after enforcement; no TRUNCATE).
+REVOKE ALL ON public.agent_task_sessions, public.agent_runtime_state,
+  public.heartbeat_runs, public.agent_wakeup_requests FROM paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_task_sessions TO paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_runtime_state TO paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.heartbeat_runs TO paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_wakeup_requests TO paperclip_app;--> statement-breakpoint
+
+-- Preserve the 0375 guard columns on agents: app may insert/update normal
+-- columns but never session_write_guard or session_reset_epoch.
+REVOKE UPDATE ON public.agents FROM paperclip_app;--> statement-breakpoint
+REVOKE INSERT ON public.agents FROM paperclip_app;--> statement-breakpoint
+DO $$
+DECLARE
+  v_col text;
+BEGIN
+  FOR v_col IN
+    SELECT column_name::text AS column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'agents'
+      AND column_name NOT IN ('session_write_guard', 'session_reset_epoch')
+  LOOP
+    EXECUTE format('GRANT UPDATE (%I) ON public.agents TO paperclip_app', v_col);
+    EXECUTE format('GRANT INSERT (%I) ON public.agents TO paperclip_app', v_col);
+  END LOOP;
+END $$;--> statement-breakpoint

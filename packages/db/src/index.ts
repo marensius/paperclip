@@ -8,6 +8,8 @@ export {
   ensurePostgresDatabase,
   resetPostgresDatabase,
   inspectMigrations,
+  inspectDatabaseRole,
+  type DatabaseRoleAttributes,
   applyPendingMigrations,
   reconcilePendingMigrationHistory,
   type MigrationState,
