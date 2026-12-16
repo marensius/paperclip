@@ -111,19 +111,22 @@ async function withOwnedChildren(root, action) {
 test("atomically publishes while the previous executable is running", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "runnerd-stage-test-"));
   const destination = path.join(root, "paperclip-runnerd");
+  const source = process.platform === "darwin" ? "/bin/sleep" : "/bin/sh";
+  const previousArgs = process.platform === "darwin" ? ["30"] : ["-c", "sleep 30"];
+  const nextArgs = process.platform === "darwin" ? ["0"] : ["-c", "exit 0"];
   await withOwnedChildren(root, async start => {
-    await stageRunnerBinary("/bin/sleep", destination);
+    await stageRunnerBinary(source, destination);
     const previous = await stat(destination);
-    const old = start(destination, ["30"]);
+    const old = start(destination, previousArgs);
     await old.spawned;
-    await stageRunnerBinary("/bin/sleep", destination);
+    await stageRunnerBinary(source, destination);
     const published = await stat(destination);
     assert.notEqual(published.ino, previous.ino);
     assert.equal(published.mode & 0o777, 0o755);
     assert.equal(old.child.exitCode, null);
     assert.equal(old.child.signalCode, null);
     assert.deepEqual(await readdir(root), ["paperclip-runnerd"]);
-    const next = start(destination, ["0"]);
+    const next = start(destination, nextArgs);
     await next.spawned; await next.closed;
     assert.equal(next.child.exitCode, 0);
   });
@@ -138,6 +141,7 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
   const built = path.join(packageRoot, "runner", "target", "release", "paperclip-runnerd");
   await withOwnedChildren(root, async start => {
     const copyHostFixture = async (input, output) => {
+      await mkdir(path.dirname(output), { recursive: true });
       await copyFile(input, output);
       if (process.platform === "darwin") {
         const slices = execFileSync("/usr/bin/lipo", ["-archs", input], { encoding: "utf8" }).trim().split(/\s+/);
@@ -146,12 +150,15 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
         if (slices.length > 1) execFileSync("/usr/bin/lipo", [input, "-thin", architecture, "-output", output]);
       }
     };
+    const previousFixture = process.platform === "darwin" ? "/bin/sleep" : "/bin/sh";
+    const builtFixture = process.platform === "darwin" ? "/bin/echo" : "/bin/bash";
+    const previousArgs = process.platform === "darwin" ? ["30"] : ["-c", "sleep 30"];
+    const builtArgs = process.platform === "darwin" ? ["rebuilt"] : ["-c", "exit 0"];
     await mkdir(path.dirname(source), { recursive: true });
     await writeFile(source, "fn main() {}\n");
-    await mkdir(path.dirname(built), { recursive: true });
-    await copyHostFixture("/bin/echo", built);
+    await copyHostFixture(builtFixture, built);
     const previousBuild = path.join(root, "previous-build");
-    await copyHostFixture("/bin/sleep", previousBuild);
+    await copyHostFixture(previousFixture, previousBuild);
     await stageRunnerBinary(previousBuild, hostTarget);
     await stageRunnerBinary(built, path.join(binaryRoot, "paperclip-runnerd"));
     const platforms = {}, releaseBytes = new Map();
@@ -177,7 +184,7 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
     const manifestPath = path.join(binaryRoot, "release-manifest.json");
     const manifest = JSON.stringify({ schema: "paperclip.runner.release-binaries.v1", sourceRevision: "a".repeat(40), platforms });
     await writeFile(manifestPath, manifest);
-    const old = start(hostTarget, ["30"]);
+    const old = start(hostTarget, previousArgs);
     await old.spawned;
     const requirement = { repoRoot: root, nativeRunnerRequired: true };
     assert.equal(paperclipRunnerBinaryNeedsBuild(requirement), true);
@@ -197,7 +204,7 @@ test("a source rebuild selects fresh dev bytes while preserving release binaries
     assert.equal(paperclipRunnerBinaryNeedsBuild(requirement), false);
     assert.equal(old.child.exitCode, null);
     assert.equal(old.child.signalCode, null);
-    const next = start(selected.binary, ["rebuilt"]);
+    const next = start(selected.binary, builtArgs);
     await next.spawned; await next.closed;
     assert.equal(next.child.exitCode, 0);
   });

@@ -336,7 +336,8 @@ test("workflow exporter runs trusted code and keeps keys out of the PR jobs", ()
   assert.equal(pr.match(/path: \.ci-profile\/\*\.ndjson\n {10}include-hidden-files: true/g).length, 9);
   const routing = readFileSync(new URL("../../workflows/ci-routing.yml", import.meta.url), "utf8");
   assert.match(routing, /PROFILE_CI: \$\{\{ steps.profile.outputs.profile_ci \}\}/);
-  assert.match(routing, /\/git\/ref\/heads\/master/);
+  assert.doesNotMatch(routing, /\/git\/ref\/heads\/master/);
+  assert.match(routing, /TRUSTED_PROFILE_SHA="412914cfa78d5abefcc34d3eb8d4bb86e461caac"/);
   assert.match(routing, /authorize\.mjs\?ref=\$TRUSTED_PROFILE_SHA/);
 });
 
