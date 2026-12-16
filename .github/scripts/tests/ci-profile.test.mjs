@@ -186,7 +186,7 @@ test("label alone cannot authorize outsiders, bots, stale revisions or outsider 
   assert.equal(associatedProfilePr(run, [pr], []), undefined);
 });
 
-test("profiling uses only infrastructure CODEOWNERS resolved at trusted master", () => {
+test("profiling uses only infrastructure CODEOWNERS resolved at a pinned trusted revision", () => {
   const source = '.github/** @owner @second\ndoc/** @outsider\n';
   assert.deepEqual(ciOwners(source), ["owner", "second"]);
   for (const invalid of ['', '.github/**', '.github/** @org/team', '.github/** @owner\n/.github/** @other']) {
@@ -194,14 +194,15 @@ test("profiling uses only infrastructure CODEOWNERS resolved at trusted master",
   }
   const endpoints = [];
   const sha = "a".repeat(40);
-  assert.deepEqual(trustedOwnerIds((endpoint) => {
+  const get = (endpoint) => {
     endpoints.push(endpoint);
-    if (endpoint.endsWith('git/ref/heads/master')) return { object: { sha } };
     if (endpoint.endsWith(`CODEOWNERS?ref=${sha}`)) return { encoding: 'base64', content: Buffer.from(source).toString('base64') };
     return { id: endpoint === '/users/owner' ? 123 : 456, type: 'User' };
-  }), [123, 456]);
+  };
+  assert.throws(() => trustedOwnerIds(get), /pinned trusted CODEOWNERS revision/);
+  assert.throws(() => trustedOwnerIds(get, "master"), /pinned trusted CODEOWNERS revision/);
+  assert.deepEqual(trustedOwnerIds(get, sha), [123, 456]);
   assert.deepEqual(endpoints, [
-    '/repos/paperclipai/paperclip/git/ref/heads/master',
     `/repos/paperclipai/paperclip/contents/.github/CODEOWNERS?ref=${sha}`, '/users/owner', '/users/second',
   ]);
 });
@@ -336,8 +337,16 @@ test("workflow exporter runs trusted code and keeps keys out of the PR jobs", ()
   assert.equal(pr.match(/path: \.ci-profile\/\*\.ndjson\n {10}include-hidden-files: true/g).length, 9);
   const routing = readFileSync(new URL("../../workflows/ci-routing.yml", import.meta.url), "utf8");
   assert.match(routing, /PROFILE_CI: \$\{\{ steps.profile.outputs.profile_ci \}\}/);
-  assert.match(routing, /\/git\/ref\/heads\/master/);
-  assert.match(routing, /authorize\.mjs\?ref=\$TRUSTED_PROFILE_SHA/);
+  assert.doesNotMatch(routing, /\/git\/ref\/heads\/master/);
+  assert.doesNotMatch(routing, /contents\/scripts\/ci-profile\/authorize\.mjs/);
+  assert.match(routing, /TRUSTED_PROFILE_SHA="[0-9a-f]{40}"/);
+  const vendored = routing.match(/cat > "\$RUNNER_TEMP\/ci-profile-authorize\.mjs" <<'([A-Z_]+)'\n([\s\S]*?)\n {10}\1\n/);
+  assert.ok(vendored, "routing workflow must vendor the authorization helper inline");
+  const helper = vendored[2].split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  const authorize = readFileSync(new URL("../../../scripts/ci-profile/authorize.mjs", import.meta.url), "utf8");
+  assert.equal(helper, authorize.trimEnd());
+  const exporter = readFileSync(new URL("../../workflows/ci-profile.yml", import.meta.url), "utf8");
+  assert.match(exporter, /TRUSTED_PROFILE_SHA: \$\{\{ github\.sha \}\}/);
 });
 
 test("artifact parsing never extracts paths or executes files and rejects oversized records", () => {

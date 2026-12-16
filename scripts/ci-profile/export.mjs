@@ -65,7 +65,7 @@ async function main() {
   const pulls = pages(`${repoPath}/commits/${run.head_sha}/pulls?per_page=100`);
   const historical = args.includes("--historical");
   if (historical && process.env.GITHUB_ACTIONS) throw new Error("Historical export is a local-only operation");
-  const ownerIds = historical ? [] : trustedOwnerIds(get);
+  const ownerIds = historical ? [] : trustedOwnerIds(get, process.env.TRUSTED_PROFILE_SHA);
   if (process.env.GITHUB_ACTIONS) {
     const exporterId = process.env.GITHUB_RUN_ID;
     const exporterAttempt = process.env.GITHUB_RUN_ATTEMPT;
