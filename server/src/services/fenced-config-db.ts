@@ -264,3 +264,100 @@ export async function fencedInstanceCensorUsernameFlag(
   const row = firstRow<{ enabled: boolean }>(rows);
   return row?.enabled === true;
 }
+
+export async function fencedInstanceSettingsRead(
+  db: Db,
+  companyId: string,
+  agentId: string,
+): Promise<{ general: unknown; experimental: unknown }> {
+  const rows = await db.execute(sql`
+    select paperclip_fence.fenced_instance_settings(
+      ${companyId}::uuid, ${agentId}::uuid
+    ) as settings
+  `);
+  const row = firstRow<{ settings: unknown }>(rows);
+  const raw = asJson(row?.settings) as { general?: unknown; experimental?: unknown } | null;
+  return {
+    general: raw?.general ?? {},
+    experimental: raw?.experimental ?? {},
+  };
+}
+
+export async function fencedChatConnectionBinding(
+  db: Db,
+  companyId: string,
+  agentId: string,
+  issueId: string,
+): Promise<{
+  state: string;
+  endpointStatus: string | null;
+  connectionStatus: string | null;
+  connectionEnabled: boolean | null;
+} | null> {
+  const rows = await db.execute(sql`
+    select paperclip_fence.fenced_chat_connection_binding(
+      ${companyId}::uuid, ${agentId}::uuid, ${issueId}::uuid
+    ) as binding
+  `);
+  const row = firstRow<{ binding: unknown }>(rows);
+  const raw = asJson(row?.binding) as Record<string, unknown> | null;
+  if (!raw) return null;
+  return {
+    state: String(raw.state),
+    endpointStatus: raw.endpointStatus === null || raw.endpointStatus === undefined
+      ? null
+      : String(raw.endpointStatus),
+    connectionStatus: raw.connectionStatus === null || raw.connectionStatus === undefined
+      ? null
+      : String(raw.connectionStatus),
+    connectionEnabled: typeof raw.connectionEnabled === "boolean" ? raw.connectionEnabled : null,
+  };
+}
+
+export async function fencedWorkAssessmentLineage(
+  db: Db,
+  companyId: string,
+  agentId: string,
+  issueId: string,
+  assessmentId: string,
+  runId: string | null,
+): Promise<{ id: string; supersedesAssessmentId: string | null } | null> {
+  const rows = await db.execute(sql`
+    select paperclip_fence.fenced_work_assessment_lineage(
+      ${companyId}::uuid,
+      ${agentId}::uuid,
+      ${assessmentId}::uuid,
+      ${issueId}::uuid,
+      ${runId}::uuid
+    ) as lineage
+  `);
+  const row = firstRow<{ lineage: unknown }>(rows);
+  const raw = asJson(row?.lineage) as Record<string, unknown> | null;
+  if (!raw) return null;
+  return {
+    id: String(raw.id),
+    supersedesAssessmentId:
+      raw.supersedesAssessmentId === null || raw.supersedesAssessmentId === undefined
+        ? null
+        : String(raw.supersedesAssessmentId),
+  };
+}
+
+export async function fencedRearmConnectionIntentDelivery(
+  db: Db,
+  companyId: string,
+  agentId: string,
+  interactionId: string,
+  now: Date,
+): Promise<number> {
+  const rows = await db.execute(sql`
+    select paperclip_fence.fenced_rearm_connection_intent_delivery(
+      ${companyId}::uuid,
+      ${agentId}::uuid,
+      ${interactionId}::uuid,
+      ${now.toISOString()}::timestamptz
+    ) as updated
+  `);
+  const row = firstRow<{ updated: number | string }>(rows);
+  return Number(row?.updated ?? 0);
+}

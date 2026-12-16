@@ -12,14 +12,22 @@ import {
   companies,
   companySecretBindings,
   companySecrets,
+  completionContracts,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
+  instanceSettings,
+  issueRecoveryActions,
+  issueThreadInteractions,
   issues,
+  nativeRunFinalizations,
+  nativeRunResults,
+  statusDecisionEffects,
   subscribeDatabaseWork,
   userCompanyPreferences,
   userSecretDeclarations,
   userSecretDefinitions,
+  workAssessments,
   withDedicatedDbConnection,
   livenessDb,
 } from "@paperclipai/db";
@@ -48,6 +56,14 @@ import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { HttpError } from "../errors.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
+import { fencedRearmConnectionIntentDelivery } from "../services/fenced-config-db.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { issueService } from "../services/issues.js";
+import { commitNativeStatusDecision } from "../services/native-runtime/status-decision-committer.js";
+import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "../services/native-runtime/status-arbiter.js";
 
 const postgresSupport = await getEmbeddedPostgresTestSupport();
 const describePostgres = postgresSupport.supported ? describe : describe.skip;
@@ -83,7 +99,14 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await adminDb.execute(sql`update agents set session_write_guard = 'observe'`);
     await adminDb.delete(agentTaskSessions);
     await adminDb.execute(sql`update heartbeat_runs set retry_of_run_id = null`);
+    await adminDb.delete(nativeRunFinalizations);
+    await adminDb.delete(statusDecisionEffects);
+    await adminDb.execute(sql`delete from public.status_decisions`);
+    await adminDb.delete(workAssessments);
+    await adminDb.delete(nativeRunResults);
+    await adminDb.delete(completionContracts);
     await adminDb.delete(heartbeatRunEvents);
+    await adminDb.execute(sql`delete from public.activity_log`);
     await adminDb.delete(heartbeatRuns);
     await adminDb.delete(agentWakeupRequests);
     await adminDb.delete(agentRuntimeState);
@@ -98,7 +121,6 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await adminDb.execute(sql`delete from public.budget_incidents`);
     await adminDb.execute(sql`delete from public.agent_config_revisions`);
     await adminDb.execute(sql`delete from public.resource_lifecycle_events`);
-    await adminDb.execute(sql`delete from public.activity_log`);
     await adminDb.execute(sql`delete from public.audit_log`).catch(() => undefined);
     await adminDb.delete(agents);
     await adminDb.delete(companies);
@@ -1341,6 +1363,397 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
       .where(eq(applicationInstances.instanceId, "unverified-pool-heartbeat"));
     expect(row?.fenceSupport).toBe(false);
     configureSharedFencedParticipantPool(createFencedParticipantPool({ db: fencedDb }), { verified: true });
+  });
+
+  it("runs verified fenced settings, blocker chat binding, and connection-intent helpers without direct table grants", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Fenced live helper path",
+      identifier: `FH-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      conversationAgentId: agentId,
+      conversationUserId: "board-user",
+      conversationState: "active",
+      statusVersion: 0,
+    });
+    await adminDb.insert(instanceSettings).values({
+      singletonKey: "default",
+      general: { censorUsernameInLogs: true },
+      experimental: { enableAgentChat: true },
+    }).onConflictDoUpdate({
+      target: instanceSettings.singletonKey,
+      set: {
+        general: { censorUsernameInLogs: true },
+        experimental: { enableAgentChat: true },
+        updatedAt: new Date(),
+      },
+    });
+    await adminDb.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      status: "failed",
+      runtimeMode: "legacy",
+      contextSnapshot: { issueId },
+      finishedAt: new Date(),
+    });
+    await adminDb.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: issueId,
+      kind: "active_run_watchdog",
+      ownerType: "board",
+      cause: "legacy_execution_requires_reconciliation",
+      status: "active",
+      fingerprint: `fenced-helper:${runId}`,
+      evidence: { runId },
+      nextAction: "Inspect the failed execution.",
+    });
+    const [interaction] = await adminDb.insert(issueThreadInteractions).values({
+      companyId,
+      issueId,
+      kind: "connection_intent",
+      status: "accepted",
+      payload: { version: 1, serviceSlug: "sentry", serviceName: "Sentry", phase: "requested" },
+    }).returning();
+    const now = new Date();
+    await adminDb.execute(sql`
+      insert into public.connection_intent_deliveries (interaction_id, company_id, delivered_at, next_attempt_at)
+      values (${interaction!.id}::uuid, ${companyId}::uuid, ${now.toISOString()}::timestamptz, ${now.toISOString()}::timestamptz)
+    `);
+
+    const adapter = createPostgresWakeQueueAdapter(runtimeDb, {
+      resolveResponsibleUserId: async () => "board-user",
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    });
+    const release = await adapter.withIssueExecutionLock(
+      { companyId, runId, now: new Date() },
+      async () => ({ outcome: { kind: "released" as const }, postCommitEffects: [] }),
+    );
+    expect(release.outcome.kind).toBe("released");
+
+    const fencedResults = await fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      const general = await instanceSettingsService(tx).getGeneral();
+      const experimental = await instanceSettingsService(tx).getExperimental();
+      const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId);
+      const rearmed = await fencedRearmConnectionIntentDelivery(
+        tx,
+        companyId,
+        agentId,
+        interaction!.id,
+        new Date(now.getTime() + 5_000),
+      );
+      return { general, experimental, blocker, rearmed };
+    });
+    expect(fencedResults.general).toMatchObject({ censorUsernameInLogs: true });
+    expect(fencedResults.experimental).toMatchObject({ enableAgentChat: true });
+    expect(fencedResults.blocker?.recoveryActionId).toBeTruthy();
+    expect(fencedResults.rearmed).toBe(1);
+    const [delivery] = await adminDb.execute<{ delivered_at: Date | null }>(sql`
+      select delivered_at from public.connection_intent_deliveries
+      where interaction_id = ${interaction!.id}::uuid
+    `);
+    expect(delivery?.delivered_at).toBeNull();
+
+    await expect(fencedDb.execute(sql`select * from public.instance_settings limit 1`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(fencedDb.execute(sql`select * from public.tool_connections limit 1`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(fencedDb.execute(sql`select * from public.work_assessments limit 1`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(fencedDb.execute(sql`select * from public.connection_intent_deliveries limit 1`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await adminDb.delete(instanceSettings).where(eq(instanceSettings.singletonKey, "default"));
+  });
+
+  it("rearms a skipped connection-intent delivery from the verified fenced run-dispatch cancellation path", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const interactionId = randomUUID();
+    const now = new Date();
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Fenced connection intent",
+      identifier: `CI-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      responsibleUserId: "board-user",
+      statusVersion: 1,
+    });
+    await adminDb.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId,
+      kind: "connection_intent",
+      status: "pending",
+      addresseeUserId: "connection-owner",
+      payload: { version: 1, serviceSlug: "sentry", serviceName: "Sentry", phase: "requested" },
+    });
+    await adminDb.execute(sql`
+      insert into public.connection_intent_deliveries (interaction_id, company_id, delivered_at, next_attempt_at)
+      values (${interactionId}::uuid, ${companyId}::uuid, ${now.toISOString()}::timestamptz, ${now.toISOString()}::timestamptz)
+    `);
+    await adminDb.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      status: "queued",
+      runtimeMode: "legacy",
+      responsibleUserId: "board-user",
+      contextSnapshot: {
+        issueId,
+        connectionIntentResolution: "existing_connection",
+        source: "connection_intent.resolved",
+        interactionKind: "connection_intent",
+        interactionId,
+      },
+    });
+
+    const cancelled = await createPostgresRunDispatchAdapter(runtimeDb).cancelStaleQueuedRun({
+      companyId,
+      runId,
+      expectedStatus: "queued",
+      now: new Date(now.getTime() + 1_000),
+    });
+    expect(cancelled).toMatchObject({
+      outcome: "cancelled",
+      errorCode: "issue_waiting_for_response",
+    });
+    const [delivery] = await adminDb.execute<{ delivered_at: Date | null; next_attempt_at: Date }>(sql`
+      select delivered_at, next_attempt_at from public.connection_intent_deliveries
+      where interaction_id = ${interactionId}::uuid
+    `);
+    expect(delivery?.delivered_at).toBeNull();
+    expect(new Date(delivery!.next_attempt_at).toISOString()).toBe(new Date(now.getTime() + 1_000).toISOString());
+  });
+
+  it("runs a native status superseding-assessment decision and comment under the verified fenced role", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    const priorAssessmentId = randomUUID();
+    const assessmentId = randomUUID();
+    const priorResultId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Fenced native decision",
+      identifier: `FN-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      statusVersion: 0,
+    });
+    await adminDb.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      runtimeModeResolvedAt: new Date(),
+      nativeIssueId: issueId,
+      contextSnapshot: { issueId },
+      completionContractId: contractId,
+      completionContractSha256: "contract:fenced-native",
+    });
+    await adminDb.insert(completionContracts).values({
+      id: contractId,
+      companyId,
+      issueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "phase6-v1",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "fenced-v1", criteria: [{ id: "objective", requirement: "fenced" }] },
+      canonicalSha256: "contract:fenced-native",
+      createdByActorType: "system",
+      createdByActorId: "fenced-test",
+    });
+    await adminDb.insert(nativeRunResults).values({
+      id: resultId,
+      companyId,
+      issueId,
+      runId,
+      completionContractId: contractId,
+      serverFingerprint: "fingerprint:fenced-native",
+      schemaStatus: "accepted",
+      resultJson: { result: { summary: "fenced" }, terminal: { runTerminalState: "succeeded" } },
+      canonicalSha256: "result:fenced-native",
+    });
+    await adminDb.insert(workAssessments).values([
+      {
+        id: priorAssessmentId,
+        companyId,
+        issueId,
+        runId,
+        contractId,
+        resultId,
+        triggerKind: "native_result",
+        triggerActorCompanyId: companyId,
+        priorIssueStatus: "in_progress",
+        priorStatusVersion: 0,
+        priorDecisionId: null,
+        policyVersion: "prior-policy",
+        assessmentJson: { reason: "prior" },
+        inputDigest: "assessment:fenced-prior",
+      },
+      {
+        id: assessmentId,
+        companyId,
+        issueId,
+        runId,
+        contractId,
+        resultId,
+        triggerKind: "native_result",
+        triggerActorCompanyId: companyId,
+        priorIssueStatus: "in_progress",
+        priorStatusVersion: 0,
+        priorDecisionId: null,
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        assessmentJson: { reason: "superseding" },
+        inputDigest: "assessment:fenced-current",
+        supersedesAssessmentId: priorAssessmentId,
+      },
+    ]);
+    await adminDb.insert(nativeRunFinalizations).values({
+      runId,
+      companyId,
+      issueId,
+      phase: "assessing",
+      resultId,
+      assessmentId,
+    });
+
+    const comment = await fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) =>
+      issueService(tx).addComment(
+        issueId,
+        "Fenced status comment",
+        { agentId, runId },
+        undefined,
+        tx,
+      ));
+    expect(comment?.body).toBe("Fenced status comment");
+
+    const committed = await commitNativeStatusDecision({
+      db: runtimeDb,
+      companyId,
+      issueId,
+      runId,
+      assessmentId,
+      priorStatus: "in_progress",
+      priorStatusVersion: 0,
+      priorDecisionId: null,
+      decision: {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve",
+        toStatus: "in_progress",
+        reasonCode: "fenced_superseding_assessment",
+        unblockDescriptor: null,
+        effects: [{ kind: "append_superseding_assessment" }],
+      },
+    });
+    expect(committed.decision.id).toBeTruthy();
+    const [effect] = await adminDb.select().from(statusDecisionEffects)
+      .where(eq(statusDecisionEffects.decisionId, committed.decision.id));
+    expect(effect).toMatchObject({
+      effectKind: "append_superseding_assessment",
+      payload: {
+        assessmentId,
+        supersedesAssessmentId: priorAssessmentId,
+      },
+    });
+  });
+
+  it("serializes a nested cross-agent fence behind the nested agent lock and rejects undeclared targets", async () => {
+    const companyId = randomUUID();
+    const oldAgentId = randomUUID();
+    const newAgentId = randomUUID();
+    const issueId = randomUUID();
+    const wakeId = randomUUID();
+    const oldRunId = randomUUID();
+    await adminDb.insert(companies).values({
+      id: companyId,
+      name: "Nested lock fixture",
+      issuePrefix: `N${companyId.slice(0, 8).toUpperCase()}`,
+      defaultResponsibleUserId: "board-user",
+    });
+    await adminDb.insert(agents).values([
+      {
+        id: oldAgentId, companyId, name: "Old assignee", adapterType: "opencode_local",
+        status: "idle", lifecycleState: "ready", lifecycleVersion: 1, sessionResetEpoch: 1,
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      },
+      {
+        id: newAgentId, companyId, name: "New assignee", adapterType: "opencode_local",
+        status: "idle", lifecycleState: "ready", lifecycleVersion: 1, sessionResetEpoch: 1,
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      },
+    ]);
+    await adminDb.insert(issues).values({
+      id: issueId, companyId, title: "Nested lock task", identifier: `NL-${issueId.slice(0, 4)}`,
+      status: "in_progress", assigneeAgentId: newAgentId, responsibleUserId: "board-user", statusVersion: 1,
+    });
+    await adminDb.insert(agentWakeupRequests).values({
+      id: wakeId, companyId, agentId: oldAgentId, source: "automation", status: "scheduled_retry",
+      payload: { issueId },
+    });
+    await adminDb.insert(heartbeatRuns).values({
+      id: oldRunId, companyId, agentId: oldAgentId, scopeKind: "issue", issueId,
+      status: "scheduled_retry", wakeupRequestId: wakeId, contextSnapshot: { issueId },
+    });
+    await adminDb.execute(sql`update agents set session_write_guard = 'enforced' where id in (${oldAgentId}, ${newAgentId})`);
+
+    const state = createHeartbeatRunState(runtimeDb);
+    const deps = createHeartbeatQueueTestDependencies(runtimeDb);
+    deps.getAgent.mockImplementation(async (id) => state.getAgent(id));
+    deps.instanceSettings.getExperimental.mockResolvedValue({ enableCases: false, enableAgentChat: false } as never);
+    deps.canStartNewExternalBotWork.mockResolvedValue(true);
+    const queue = createHeartbeatQueue(runtimeDb, deps);
+
+    await expect(fencedTransaction(runtimeDb, { companyId, agentId: newAgentId }, async (tx) => {
+      await fencedTransaction(tx, { companyId, agentId: oldAgentId }, async () => "nested");
+    })).rejects.toMatchObject({ code: "fence_target_not_prelocked" });
+
+    let releaseOld!: () => void;
+    const oldLockHeld = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let oldLockReady!: () => void;
+    const oldReady = new Promise<void>((resolve) => { oldLockReady = resolve; });
+    const holder = fencedTransaction(runtimeDb, { companyId, agentId: oldAgentId }, async () => {
+      oldLockReady();
+      await oldLockHeld;
+    });
+    await oldReady;
+    const pending = queue.enqueueWakeup(newAgentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId },
+      requestedByActorType: "user",
+      requestedByActorId: "board",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const [beforeRelease] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, oldRunId));
+    expect(beforeRelease.status).toBe("scheduled_retry");
+    releaseOld();
+    await holder;
+    const admitted = await pending;
+    expect(admitted?.agentId).toBe(newAgentId);
+    const [afterRelease] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, oldRunId));
+    expect(afterRelease).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
   });
 
   it("requires an active capability for the fenced censor-username flag function", async () => {

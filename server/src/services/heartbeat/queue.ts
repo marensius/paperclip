@@ -158,7 +158,12 @@ import {
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
-import { fencedTransaction, getActiveFencedTransaction, isRunEpochStale } from "../fenced-participant-pool.js";
+import {
+  type AgentFenceTarget,
+  fencedTransaction,
+  getActiveFencedTransaction,
+  isRunEpochStale,
+} from "../fenced-participant-pool.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
 import type { createHeartbeatRunState } from "./run-state.js";
@@ -2875,6 +2880,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
 
+      const discoverPrelockAgents = async (): Promise<AgentFenceTarget[]> => {
+        if (!isUuidLike(issueId)) return [];
+        const [issueHint] = await db
+          .select({ executionRunId: issues.executionRunId })
+          .from(issues)
+          .where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issueId)))
+          .limit(1);
+        const rows = await db
+          .select({ agentId: heartbeatRuns.agentId })
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.companyId, agent.companyId),
+            inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
+            or(
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+              eq(heartbeatRuns.nativeIssueId, issueId),
+              ...(issueHint?.executionRunId
+                ? [eq(heartbeatRuns.id, issueHint.executionRunId)]
+                : []),
+            ),
+          ));
+        const targets = new Map<string, AgentFenceTarget>();
+        for (const row of rows) {
+          if (!row.agentId || row.agentId === agentId) continue;
+          targets.set(row.agentId, { companyId: agent.companyId, agentId: row.agentId });
+        }
+        return [...targets.values()];
+      };
+      const prelockAgents = await discoverPrelockAgents();
+
       const outcome = await fencedTransaction(db, { companyId: agent.companyId, agentId }, async (tx, fence) => {
           const [lockedAgent] = await tx
             .select()
@@ -4474,7 +4509,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // transitions to "running" — Fix A (lazy locking).
 
           return { kind: "queued" as const, run: newRun };
-        })
+        }, { prelockAgents })
         .catch((error) => {
           if (isExternalChatWaitAuthorizationContention(error))
             return { kind: "deferred" as const };

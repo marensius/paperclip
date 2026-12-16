@@ -43,6 +43,11 @@ export type FenceTarget = {
   wakeupId?: string | null;
 };
 
+export type AgentFenceTarget = {
+  companyId: string;
+  agentId: string;
+};
+
 export type FencedParticipantPool = {
   url: string;
   db: Db;
@@ -64,6 +69,7 @@ type FenceContext = {
   pool?: FencedParticipantPool;
   fenceTransactions?: boolean;
   target?: FenceTarget;
+  lockedAgentTargets?: Set<string>;
 };
 
 const fenceContext = new AsyncLocalStorage<FenceContext>();
@@ -195,14 +201,56 @@ export async function getFencedTransactionIdentity(tx: Db): Promise<{
   };
 }
 
+function agentFenceLockKey(companyId: string, agentId: string): string {
+  return `paperclip.agent_session_fence:${companyId}:${agentId}`;
+}
+
+function agentFenceTargetKey(companyId: string, agentId: string): string {
+  return `${companyId}:${agentId}`;
+}
+
+function uniqueAgentFenceTargets(targets: AgentFenceTarget[]): AgentFenceTarget[] {
+  const unique = new Map<string, AgentFenceTarget>();
+  for (const target of targets) {
+    if (!target.companyId || !target.agentId) continue;
+    unique.set(agentFenceTargetKey(target.companyId, target.agentId), target);
+  }
+  return [...unique.values()];
+}
+
+function lockedAgentTargetKeys(targets: AgentFenceTarget[]): Set<string> {
+  return new Set(uniqueAgentFenceTargets(targets).map((target) =>
+    agentFenceTargetKey(target.companyId, target.agentId)));
+}
+
 export async function acquireAgentSessionFenceLock(
   tx: Db,
   companyId: string,
   agentId: string,
 ): Promise<void> {
   await tx.execute(sql`
-    select pg_advisory_xact_lock(hashtextextended(${`paperclip.agent_session_fence:${companyId}:${agentId}`}, 0))
+    select pg_advisory_xact_lock(hashtextextended(${agentFenceLockKey(companyId, agentId)}, 0))
   `);
+}
+
+/**
+ * Acquire per-agent fence advisory locks in deterministic lock-key order so a
+ * transaction that spans more than one agent cannot deadlock with another
+ * multi-agent fence or a guarded reset.
+ */
+export async function acquireAgentSessionFenceLocks(
+  tx: Db,
+  targets: AgentFenceTarget[],
+): Promise<void> {
+  const ordered = uniqueAgentFenceTargets(targets)
+    .sort((left, right) => {
+      const leftKey = agentFenceLockKey(left.companyId, left.agentId);
+      const rightKey = agentFenceLockKey(right.companyId, right.agentId);
+      return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+    });
+  for (const target of ordered) {
+    await acquireAgentSessionFenceLock(tx, target.companyId, target.agentId);
+  }
 }
 
 async function issueCapabilityNonce(tx: Db, companyId: string, agentId: string): Promise<string> {
@@ -377,7 +425,7 @@ async function isLegacySuperuserDb(db: Db): Promise<boolean> {
 async function resolveLegacyFence(
   tx: Db,
   target: FenceTarget,
-  options?: { serializeAgent?: boolean },
+  options?: { serializeAgent?: boolean; prelockAgents?: AgentFenceTarget[] },
 ): Promise<LockedAgentSessionFence> {
   const fallback: LockedAgentSessionFence = {
     agentId: target.agentId ?? "",
@@ -422,7 +470,10 @@ async function resolveLegacyFence(
   }
   if (!companyId || !agentId) return fallback;
   if (options?.serializeAgent !== false) {
-    await acquireAgentSessionFenceLock(tx, companyId, agentId);
+    await acquireAgentSessionFenceLocks(tx, [
+      { companyId, agentId },
+      ...(options?.prelockAgents ?? []),
+    ]);
   }
   const row = await readAgentFenceRow(tx, companyId, agentId);
   if (!row) return { ...fallback, agentId, companyId, authoritative: true };
@@ -438,6 +489,7 @@ export async function fencedTransaction<T>(
     statementTimeoutMs?: number;
     requireFence?: boolean;
     serializeAgent?: boolean;
+    prelockAgents?: AgentFenceTarget[];
   },
 ): Promise<T> {
   const active = fenceContext.getStore();
@@ -462,8 +514,16 @@ export async function fencedTransaction<T>(
     }
     // Cross-agent work inside an active fenced transaction (for example
     // cancelling a reassigned agent's stale scheduled retry) runs with its own
-    // capability in the same transaction. Switch the transaction-local GUC for
-    // the duration of the callback and restore the active capability after.
+    // capability in the same transaction. The nested agent must already be in
+    // the outer transaction's sorted prelock set; acquiring a lock lazily here
+    // would violate lock-key order and could deadlock with a guarded reset.
+    const nestedKey = agentFenceTargetKey(resolvedNested.companyId, resolvedNested.agentId);
+    if (!active.lockedAgentTargets?.has(nestedKey)) {
+      throw new FencedParticipantError(
+        "fence_target_not_prelocked",
+        `Cross-agent fenced target ${resolvedNested.agentId} was not included in the outer sorted fence lock set.`,
+      );
+    }
     if (!active.pool || !active.fence.nonce) {
       if (typeof (active.tx as { execute?: unknown }).execute !== "function") {
         return fn(active.tx, {
@@ -536,19 +596,47 @@ export async function fencedTransaction<T>(
     }
     return db.transaction(async (transaction) => {
       const tx = transaction as unknown as Db;
-      const legacyFence = await resolveLegacyFence(tx, target, { serializeAgent: options?.serializeAgent });
-      return fenceContext.run({ tx, fence: legacyFence, fenceTransactions: true }, () =>
-        fn(tx, legacyFence));
+      const legacyFence = await resolveLegacyFence(tx, target, {
+        serializeAgent: options?.serializeAgent,
+        prelockAgents: options?.prelockAgents,
+      });
+      const lockedTargets = options?.serializeAgent === false
+        ? new Set<string>()
+        : lockedAgentTargetKeys([
+            { companyId: legacyFence.companyId, agentId: legacyFence.agentId },
+            ...(options?.prelockAgents ?? []),
+          ]);
+      return fenceContext.run({
+        tx,
+        fence: legacyFence,
+        fenceTransactions: true,
+        lockedAgentTargets: lockedTargets,
+      }, () => fn(tx, legacyFence));
     });
   }
   const resolved = await resolveFenceTarget(db, target);
   return pool.db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
     await setFenceTimeouts(tx, options);
+    const prelockTargets = options?.serializeAgent === false
+      ? []
+      : [
+          { companyId: resolved.companyId, agentId: resolved.agentId },
+          ...(options?.prelockAgents ?? []),
+        ];
+    if (prelockTargets.length > 0) {
+      await acquireAgentSessionFenceLocks(tx, prelockTargets);
+    }
     const fence = await lockAgentSessionFence(tx, resolved.companyId, resolved.agentId, {
-      serializeAgent: options?.serializeAgent,
+      serializeAgent: false,
     });
-    return fenceContext.run({ tx, fence, pool, fenceTransactions: true }, () => fn(tx, fence));
+    return fenceContext.run({
+      tx,
+      fence,
+      pool,
+      fenceTransactions: true,
+      lockedAgentTargets: lockedAgentTargetKeys(prelockTargets),
+    }, () => fn(tx, fence));
   });
 }
 

@@ -141,6 +141,47 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
       issues_update: true,
       issues_delete: true,
     });
+    const deniedRuntimeTables = await ownerDb.execute<{ table_name: string; can_select: boolean; can_delete: boolean }>(sql`
+      select t.table_name,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'SELECT') as can_select,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'DELETE') as can_delete
+      from (values
+        ('company_secrets'),
+        ('company_secret_versions'),
+        ('company_secret_bindings'),
+        ('user_secret_definitions'),
+        ('user_secret_declarations'),
+        ('secret_access_events'),
+        ('agent_api_keys'),
+        ('agent_identity_keys'),
+        ('board_api_keys'),
+        ('account'),
+        ('session'),
+        ('user'),
+        ('verification'),
+        ('adapter_auth_sessions'),
+        ('mcp_oauth_tokens'),
+        ('tool_oauth_states'),
+        ('tool_mcp_gateway_tokens'),
+        ('tool_gateway_sessions'),
+        ('browser_use_sessions')
+      ) as t(table_name)
+    `);
+    expect(deniedRuntimeTables.every((row) => row.can_select === false && row.can_delete === false)).toBe(true);
+    for (const table of ["company_secrets", "company_secret_versions", "account", "session", "agent_api_keys"]) {
+      await expect(appDb.execute(sql.raw(`select * from public.${table} limit 1`)))
+        .rejects.toMatchObject({ cause: { code: "42501" } });
+    }
+    const allowedRuntimeTables = await ownerDb.execute<{ table_name: string; can_dml: boolean }>(sql`
+      select t.table_name,
+        (has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'SELECT')
+          and has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'INSERT')
+          and has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'UPDATE')
+          and has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'DELETE')) as can_dml
+      from (values ('companies'), ('issues'), ('issue_comments'), ('instance_settings')) as t(table_name)
+    `);
+    expect(allowedRuntimeTables.every((row) => row.can_dml === true)).toBe(true);
+
     await expect(appDb.execute(sql`select * from paperclip_fence.schema_pins limit 1`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
   });

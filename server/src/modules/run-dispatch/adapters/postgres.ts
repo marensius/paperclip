@@ -1,4 +1,5 @@
 import { fencedTransaction, getActiveFencedTransaction, isRunEpochStale } from "../../../services/fenced-participant-pool.js";
+import { activeFencedTransactionFor, fencedRearmConnectionIntentDelivery } from "../../../services/fenced-config-db.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
@@ -990,10 +991,21 @@ export function createPostgresRunDispatchAdapter(
         // The partial wake-key uniqueness fence permits another delivery after
         // this skipped receipt. Rearm atomically so restored access or a later
         // answer can resume the untouched request after a restart.
-        await tx.update(connectionIntentDeliveries).set({ deliveredAt: null, nextAttemptAt: now }).where(and(
-          eq(connectionIntentDeliveries.companyId, row.companyId),
-          eq(connectionIntentDeliveries.interactionId, context.interactionId),
-        ));
+        const activeFence = activeFencedTransactionFor(tx as unknown as Db);
+        if (activeFence) {
+          await fencedRearmConnectionIntentDelivery(
+            activeFence.tx,
+            activeFence.fence.companyId,
+            activeFence.fence.agentId,
+            context.interactionId,
+            now,
+          );
+        } else {
+          await tx.update(connectionIntentDeliveries).set({ deliveredAt: null, nextAttemptAt: now }).where(and(
+            eq(connectionIntentDeliveries.companyId, row.companyId),
+            eq(connectionIntentDeliveries.interactionId, context.interactionId),
+          ));
+        }
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
       }
 

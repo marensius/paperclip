@@ -379,7 +379,9 @@ GRANT SELECT, UPDATE, DELETE ON public.agent_api_keys TO paperclip_fence_owner;-
 GRANT SELECT, INSERT ON public.resource_lifecycle_events TO paperclip_fence_owner;--> statement-breakpoint
 GRANT USAGE, SELECT ON SEQUENCE public.resource_lifecycle_events_id_seq TO paperclip_fence_owner;--> statement-breakpoint
 GRANT SELECT, UPDATE ON public.user_company_preferences TO paperclip_fence_owner;--> statement-breakpoint
-GRANT SELECT ON public.instance_settings, public.tool_connections, public.connection_grants TO paperclip_fence_owner;--> statement-breakpoint
+GRANT SELECT ON public.instance_settings, public.tool_connections, public.connection_grants,
+  public.chat_conversations, public.chat_endpoints, public.work_assessments TO paperclip_fence_owner;--> statement-breakpoint
+GRANT SELECT, UPDATE ON public.connection_intent_deliveries TO paperclip_fence_owner;--> statement-breakpoint
 GRANT UPDATE (reports_to) ON public.agents TO paperclip_fence_owner;--> statement-breakpoint
 
 CREATE OR REPLACE FUNCTION paperclip_fence.require_active_agent_fence(
@@ -862,6 +864,106 @@ BEGIN
   RETURN v_count;
 END $$;--> statement-breakpoint
 
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_instance_settings(
+  p_company_id uuid,
+  p_agent_id uuid
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  SELECT jsonb_build_object(
+    'general', COALESCE(s.general, '{}'::jsonb),
+    'experimental', COALESCE(s.experimental, '{}'::jsonb)
+  ) INTO v_result
+  FROM public.instance_settings s
+  WHERE s.singleton_key = 'default'
+  LIMIT 1;
+  RETURN COALESCE(v_result, jsonb_build_object('general', '{}'::jsonb, 'experimental', '{}'::jsonb));
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_chat_connection_binding(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_issue_id uuid
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  SELECT jsonb_build_object(
+    'state', c.state,
+    'endpointStatus', e.status,
+    'connectionStatus', tc.status,
+    'connectionEnabled', tc.enabled
+  ) INTO v_result
+  FROM public.chat_conversations c
+  LEFT JOIN public.chat_endpoints e
+    ON e.company_id = p_company_id AND e.id = c.endpoint_id
+  LEFT JOIN public.tool_connections tc
+    ON tc.company_id = p_company_id AND tc.id = e.connection_id
+  WHERE c.company_id = p_company_id AND c.issue_id = p_issue_id
+  LIMIT 1;
+  RETURN v_result;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_work_assessment_lineage(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_assessment_id uuid,
+  p_issue_id uuid,
+  p_run_id uuid
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  SELECT jsonb_build_object(
+    'id', w.id,
+    'supersedesAssessmentId', w.supersedes_assessment_id
+  ) INTO v_result
+  FROM public.work_assessments w
+  WHERE w.id = p_assessment_id
+    AND w.company_id = p_company_id
+    AND w.issue_id = p_issue_id
+    AND (p_run_id IS NULL OR w.run_id = p_run_id)
+  LIMIT 1;
+  RETURN v_result;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_rearm_connection_intent_delivery(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_interaction_id uuid,
+  p_now timestamptz
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_count integer;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  UPDATE public.connection_intent_deliveries
+  SET delivered_at = NULL, next_attempt_at = p_now
+  WHERE company_id = p_company_id AND interaction_id = p_interaction_id;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END $$;--> statement-breakpoint
+
 ALTER FUNCTION paperclip_fence.require_active_agent_fence(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.direct_capability_ok(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.guard_fenced_agent_write() OWNER TO paperclip_fence_owner;--> statement-breakpoint
@@ -877,6 +979,10 @@ ALTER FUNCTION paperclip_fence.fenced_clear_primary_agent(uuid, uuid) OWNER TO p
 ALTER FUNCTION paperclip_fence.fenced_revoke_agent_api_keys(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.fenced_delete_agent_api_keys(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.fenced_detach_agent_reports(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_instance_settings(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_chat_connection_binding(uuid, uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_work_assessment_lineage(uuid, uuid, uuid, uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_rearm_connection_intent_delivery(uuid, uuid, uuid, timestamptz) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 
 DO $$
 DECLARE
@@ -897,7 +1003,11 @@ BEGIN
     'paperclip_fence.fenced_clear_primary_agent(uuid,uuid)',
     'paperclip_fence.fenced_revoke_agent_api_keys(uuid,uuid)',
     'paperclip_fence.fenced_delete_agent_api_keys(uuid,uuid)',
-    'paperclip_fence.fenced_detach_agent_reports(uuid,uuid)'
+    'paperclip_fence.fenced_detach_agent_reports(uuid,uuid)',
+    'paperclip_fence.fenced_instance_settings(uuid,uuid)',
+    'paperclip_fence.fenced_chat_connection_binding(uuid,uuid,uuid)',
+    'paperclip_fence.fenced_work_assessment_lineage(uuid,uuid,uuid,uuid,uuid)',
+    'paperclip_fence.fenced_rearm_connection_intent_delivery(uuid,uuid,uuid,timestamptz)'
   ] LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_fn);
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM paperclip_app', v_fn);
@@ -917,26 +1027,107 @@ GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_clear_primary_agent(uuid, uuid)
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_revoke_agent_api_keys(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_delete_agent_api_keys(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_detach_agent_reports(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_instance_settings(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_chat_connection_binding(uuid, uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_work_assessment_lineage(uuid, uuid, uuid, uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_rearm_connection_intent_delivery(uuid, uuid, uuid, timestamptz) TO paperclip_fenced;--> statement-breakpoint
 REVOKE EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_secret_bindings(uuid, uuid, boolean, jsonb, jsonb) FROM paperclip_app;--> statement-breakpoint
 REVOKE EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid, uuid, boolean, text, jsonb) FROM paperclip_app;--> statement-breakpoint
 REVOKE EXECUTE ON FUNCTION paperclip_fence.fenced_create_managed_local_secret(uuid, uuid, text, text, jsonb, text, text, text, uuid, text) FROM paperclip_app;--> statement-breakpoint
 
 -- B4: least-privilege runtime grants for the non-superuser paperclip_app role.
--- Grants are additive/idempotent statements applied by the reviewed migration
--- pipeline. The runtime needs USAGE (not CREATE/ownership) on public, DML on
--- application tables/sequences/functions, while every 0375 protection (guard
--- columns, cutover/reset tables, application_instances, protected-table ACLs
--- and the private paperclip_fence schema) is preserved below.
+-- Grants are explicit and additive for reviewed application tables only. The
+-- runtime receives USAGE (not CREATE/ownership) on public, DML on the named
+-- application tables/sequences/functions, while secret material, credentials,
+-- authentication/token stores, plugin-private state, 0375 cutover/reset tables,
+-- `application_instances` (SELECT/INSERT/UPDATE only), and protected-table ACLs
+-- keep their reviewed boundaries.
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;--> statement-breakpoint
 REVOKE CREATE ON SCHEMA public FROM paperclip_app;--> statement-breakpoint
 GRANT USAGE ON SCHEMA public TO paperclip_app;--> statement-breakpoint
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO paperclip_app;--> statement-breakpoint
+-- Remove any stale broad table privilege before the explicit allowlist below.
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM paperclip_app;--> statement-breakpoint
+DO $$
+DECLARE
+  v_table text;
+BEGIN
+  FOREACH v_table IN ARRAY ARRAY[
+    'accounting_runtime_baselines', 'activity_log', 'agent_commentary', 'agent_config_revisions', 'agent_instruction_heads', 'agent_instruction_revisions',
+    'agent_instruction_working_copies', 'agent_memberships', 'agent_session_goal_actions', 'agents', 'ai_connection_defaults', 'ai_connection_pools',
+    'ai_connection_router_cursors', 'ai_connection_task_pins', 'ai_provider_defaults', 'ai_subscription_connections', 'ai_subscription_prices', 'ai_subscriptions',
+    'announcement_dismissals', 'announcement_publications', 'approval_comments', 'approvals', 'assets', 'billing_invoice_lines',
+    'billing_invoices', 'browser_use_browsers', 'browser_use_runs', 'browser_use_settings', 'budget_incidents', 'budget_policies',
+    'budget_reservations', 'built_in_managed_resources', 'case_access_sources', 'case_attachments', 'case_documents', 'case_events',
+    'case_handoffs', 'case_issue_links', 'case_labels', 'cases', 'chat_actions', 'chat_agent_routes',
+    'chat_completion_deliveries', 'chat_conversations', 'chat_deliveries', 'chat_discord_command_owners', 'chat_endpoint_resources', 'chat_endpoints',
+    'chat_external_principals', 'chat_github_configurations', 'chat_github_reviews', 'chat_message_links', 'chat_publications', 'chat_sdk_state',
+    'chat_slack_manager_grants', 'chat_slack_registrations', 'chat_task_handoffs', 'chat_voice_callbacks', 'chat_voice_phone_lines', 'chat_voice_replies',
+    'chat_voice_reports', 'chat_voice_tool_calls', 'companies', 'company_decision_models', 'company_fast_responses', 'company_logos',
+    'company_memberships', 'company_observability', 'company_onboarding_seeds', 'company_prompt_injection_prevention', 'company_skill_comments', 'company_skill_import_budgets',
+    'company_skill_policies', 'company_skill_repository_snapshots', 'company_skill_source_entries', 'company_skill_sources', 'company_skill_stars', 'company_skill_test_inputs',
+    'company_skill_test_run_templates', 'company_skill_test_runs', 'company_skill_versions', 'company_skills', 'company_transfer_runs', 'company_user_sidebar_preferences',
+    'completion_contracts', 'connection_event_deliveries', 'connection_intent_deliveries', 'cost_adjustments', 'cost_events', 'decision_archive_notification_outbox',
+    'decision_bundles', 'decision_effect_executions', 'decision_invocations', 'decision_queue_items', 'decision_queues', 'decision_retention',
+    'decision_target_issues', 'decision_training_examples', 'decision_triage', 'decision_triage_events', 'decisions', 'document_annotation_anchor_snapshots',
+    'document_annotation_comments', 'document_annotation_threads', 'document_memberships', 'document_revisions', 'documents', 'dot_mailbox_items',
+    'dot_runner_assignments', 'dot_runner_operations', 'email_endpoints', 'email_messages', 'email_sends', 'environment_custom_image_setup_sessions',
+    'environment_custom_image_templates', 'environment_leases', 'environments', 'execution_workspace_repositories', 'execution_workspace_repository_access', 'execution_workspace_repository_roots',
+    'execution_workspace_restore_points', 'execution_workspace_runtime_leases', 'execution_workspaces', 'external_agent_holds', 'external_object_mentions', 'fast_response_requests',
+    'feedback_exports', 'feedback_votes', 'finance_events', 'folders', 'goals', 'grok_bot_routines',
+    'heartbeat_run_events', 'heartbeat_run_watchdog_decisions', 'inbox_dismissals', 'instance_settings', 'instance_user_roles', 'issue_access_grants',
+    'issue_approvals', 'issue_attachments', 'issue_comments', 'issue_create_idempotency_keys', 'issue_documents', 'issue_execution_decisions',
+    'issue_inbox_archives', 'issue_labels', 'issue_plan_decompositions', 'issue_question_response_deliveries', 'issue_read_states', 'issue_recovery_actions',
+    'issue_reference_mentions', 'issue_relations', 'issue_thread_interactions', 'issue_tree_hold_members', 'issue_tree_holds', 'issue_watchdogs',
+    'issue_work_products', 'issues', 'labels', 'managed_agent_profiles', 'mcp_attachment_uploads', 'mcp_event_admissions',
+    'mcp_event_deliveries', 'mcp_event_subscriptions', 'mcp_mutation_receipts', 'muse_idle_receipts', 'muse_input_deliveries', 'muse_mailbox_items',
+    'muse_receiver_contact_buckets', 'muse_runner_assignments', 'muse_runner_operations', 'native_run_finalizations', 'native_run_results', 'pipeline_automation_executions',
+    'pipeline_case_blockers', 'pipeline_case_documents', 'pipeline_case_events', 'pipeline_case_issue_links', 'pipeline_cases', 'pipeline_documents',
+    'pipeline_stages', 'pipeline_transitions', 'pipelines', 'plugin_company_settings', 'plugin_database_namespaces', 'plugin_job_runs',
+    'plugin_lifecycle_acknowledgments', 'plugin_managed_resources', 'plugin_migrations', 'plugins', 'principal_permission_grants', 'project_access_members',
+    'project_goals', 'project_memberships', 'project_skill_sources', 'project_workspaces', 'projects', 'prompt_injection_invocations',
+    'provider_billing_snapshots', 'provider_trace_records', 'remote_agent_profiles', 'resource_lifecycle_events', 'routine_documents', 'routine_revisions',
+    'routine_runs', 'routine_triggers', 'routines', 'run_identity_contexts', 'run_usage_receipts', 'runner_api_response_reservations',
+    'smoke_run_steps', 'smoke_runs', 'status_card_updates', 'status_cards', 'status_decision_effects', 'status_decisions',
+    'summary_slots', 'tool_action_deliveries', 'tool_action_requests', 'tool_applications', 'tool_call_events', 'tool_catalog_entries',
+    'tool_connection_app_snapshots', 'tool_connection_app_syncs', 'tool_connection_installs', 'tool_connections', 'tool_gateway_rate_limit_counters', 'tool_invocations',
+    'tool_mcp_gateways', 'tool_policies', 'tool_profile_bindings', 'tool_profile_entries', 'tool_profiles', 'tool_rate_limit_counters',
+    'tool_runtime_metric_counters', 'tool_runtime_slots', 'tool_stdio_command_templates', 'user_company_preferences', 'user_inbox_agent_policies', 'user_sidebar_preferences',
+    'work_assessments', 'workflows', 'workspace_operations', 'workspace_runtime_services'
+  ] LOOP
+    IF to_regclass(format('public.%I', v_table)) IS NOT NULL THEN
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO paperclip_app', v_table);
+    END IF;
+  END LOOP;
+END $$;--> statement-breakpoint
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO paperclip_app;--> statement-breakpoint
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO paperclip_app;--> statement-breakpoint
 REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
 
--- Preserve 0375 revokes: fence control/reset tables and the private schema stay
--- closed to the runtime role, and application_instances keeps no DELETE.
+-- Defense in depth: keep secret, credential, authentication, plugin-private,
+-- and control-plane stores unreadable/unwritable even if an earlier grant
+-- existed.
+DO $$
+DECLARE
+  v_table text;
+BEGIN
+  FOREACH v_table IN ARRAY ARRAY[
+    'account', 'adapter_auth_sessions', 'agent_api_keys', 'agent_identity_keys', 'board_api_keys',
+    'browser_use_sessions', 'chat_endpoint_leases', 'chat_github_registrations', 'chat_identity_links', 'chat_teams_file_transfers',
+    'chat_voice_inbound_calls', 'chat_voice_sessions', 'cli_auth_challenges', 'company_secret_bindings', 'company_secret_proposals',
+    'company_secret_provider_configs', 'company_secret_versions', 'company_secrets', 'connection_grant_delegations', 'connection_grant_members',
+    'connection_grants', 'connection_token_issuances', 'dot_agent_bindings', 'external_objects', 'grok_bot_dispatches',
+    'invites', 'join_requests', 'mcp_file_tickets', 'mcp_oauth_clients', 'mcp_oauth_device_requests',
+    'mcp_oauth_grants', 'mcp_oauth_metadata_admissions', 'mcp_oauth_requests', 'mcp_oauth_tokens', 'muse_agent_bindings',
+    'muse_credentials', 'plugin_config', 'plugin_entities', 'plugin_jobs', 'plugin_logs',
+    'plugin_state', 'plugin_webhook_deliveries', 'routine_webhook_test_receipts', 'secret_access_events', 'session',
+    'tool_access_audit_events', 'tool_gateway_sessions', 'tool_mcp_gateway_tokens', 'tool_oauth_states', 'user',
+    'user_secret_declarations', 'user_secret_definitions', 'verification'
+  ] LOOP
+    IF to_regclass(format('public.%I', v_table)) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, paperclip_app', v_table);
+    END IF;
+  END LOOP;
+END $$;--> statement-breakpoint
 REVOKE ALL ON public.agent_session_fence_cutovers, public.agent_session_reset_requests,
   public.agent_session_reset_request_tombstones FROM PUBLIC, paperclip_app;--> statement-breakpoint
 REVOKE ALL ON public.application_instances FROM paperclip_app;--> statement-breakpoint

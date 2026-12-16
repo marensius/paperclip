@@ -1,4 +1,5 @@
 import { fencedTransaction } from "../fenced-participant-pool.js";
+import { activeFencedTransactionFor, fencedWorkAssessmentLineage } from "../fenced-config-db.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { readNativeMonitorDelivery, type NativeMonitorDelivery } from "./native-monitor-delivery.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
@@ -1100,22 +1101,35 @@ async function materializeDecisionEffect(input: {
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!lineage) throw new Error("native_superseded_assessment_missing");
+    const activeFence = activeFencedTransactionFor(input.tx);
     if (!input.issue.lastStatusDecisionId) {
-      const assessment = await input.tx
-        .select({
-          id: workAssessments.id,
-          supersedesAssessmentId: workAssessments.supersedesAssessmentId,
-        })
-        .from(workAssessments)
-        .where(
-          and(
-            eq(workAssessments.id, lineage.currentAssessmentId),
-            eq(workAssessments.companyId, input.companyId),
-            eq(workAssessments.issueId, input.issue.id),
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null);
+      let assessment: { id: string; supersedesAssessmentId: string | null } | null = null;
+      if (activeFence) {
+        assessment = await fencedWorkAssessmentLineage(
+          activeFence.tx,
+          activeFence.fence.companyId,
+          activeFence.fence.agentId,
+          input.issue.id,
+          lineage.currentAssessmentId,
+          null,
+        );
+      } else {
+        assessment = await input.tx
+          .select({
+            id: workAssessments.id,
+            supersedesAssessmentId: workAssessments.supersedesAssessmentId,
+          })
+          .from(workAssessments)
+          .where(
+            and(
+              eq(workAssessments.id, lineage.currentAssessmentId),
+              eq(workAssessments.companyId, input.companyId),
+              eq(workAssessments.issueId, input.issue.id),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+      }
       if (!assessment?.supersedesAssessmentId) {
         throw new Error("native_superseding_assessment_not_linked");
       }
@@ -1144,22 +1158,34 @@ async function materializeDecisionEffect(input: {
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!prior) throw new Error("native_superseded_assessment_missing");
-    const assessment = await input.tx
-      .select({
-        id: workAssessments.id,
-        supersedesAssessmentId: workAssessments.supersedesAssessmentId,
-      })
-      .from(workAssessments)
-      .where(
-        and(
-          eq(workAssessments.id, lineage.currentAssessmentId),
-          eq(workAssessments.companyId, input.companyId),
-          eq(workAssessments.issueId, input.issue.id),
-          eq(workAssessments.runId, input.runId),
-        ),
-      )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    let assessment: { id: string; supersedesAssessmentId: string | null } | null = null;
+    if (activeFence) {
+      assessment = await fencedWorkAssessmentLineage(
+        activeFence.tx,
+        activeFence.fence.companyId,
+        activeFence.fence.agentId,
+        input.issue.id,
+        lineage.currentAssessmentId,
+        input.runId,
+      );
+    } else {
+      assessment = await input.tx
+        .select({
+          id: workAssessments.id,
+          supersedesAssessmentId: workAssessments.supersedesAssessmentId,
+        })
+        .from(workAssessments)
+        .where(
+          and(
+            eq(workAssessments.id, lineage.currentAssessmentId),
+            eq(workAssessments.companyId, input.companyId),
+            eq(workAssessments.issueId, input.issue.id),
+            eq(workAssessments.runId, input.runId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+    }
     if (!assessment?.supersedesAssessmentId) {
       throw new Error("native_superseding_assessment_not_linked");
     }

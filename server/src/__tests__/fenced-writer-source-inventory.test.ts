@@ -160,7 +160,12 @@ describe("fenced participant writer source inventory", () => {
       "utf8",
     );
     expect(migration).toContain("GRANT SELECT, INSERT, UPDATE ON public.application_instances TO paperclip_app");
-    expect(migration).toContain("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO paperclip_app");
+    expect(migration).not.toMatch(/GRANT[^;]*(SELECT|INSERT|UPDATE|DELETE)[^;]*ON ALL TABLES IN SCHEMA public TO paperclip_app/i);
+    expect(migration).toContain("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM paperclip_app");
+    expect(migration).toContain("'company_secrets'");
+    expect(migration).toContain("'agent_api_keys'");
+    expect(migration).toContain("'account'");
+    expect(migration).toContain("'session'");
     expect(migration).toContain("REVOKE ALL ON public.agent_session_fence_cutovers");
     expect(migration).toContain("REVOKE UPDATE ON public.agents FROM paperclip_app");
     expect(migration).not.toMatch(/GRANT\s+ALL/i);
