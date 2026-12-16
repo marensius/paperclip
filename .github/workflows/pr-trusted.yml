@@ -1,8 +1,9 @@
 name: Trusted PR CI
 
-# Rollout is intentionally two-step: merge this reusable workflow first, then
-# replace pr.yml with an immutable-SHA caller so the active CI definition cannot
-# drift from this file.
+# Vendored trusted PR workflow. The caller (pr.yml) and the gate job below
+# both resolve from this repository revision, and the gate pins its CI
+# authorization helper to the reviewed upstream release SHA. No mutable
+# paperclipai/paperclip @master workflow or helper refs are used.
 on:
   workflow_call:
 
@@ -22,7 +23,7 @@ concurrency:
 
 jobs:
   gate:
-    uses: paperclipai/paperclip/.github/workflows/ci-routing.yml@master
+    uses: ./.github/workflows/ci-routing.yml
 
   policy:
     needs: [gate]
