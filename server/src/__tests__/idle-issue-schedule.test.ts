@@ -6,6 +6,7 @@ import { agents, agentApiKeys, agentWakeupRequests, companies, createDb, heartbe
 import { beginIdleTrackedWork, idleWorkSnapshot } from "../services/task-admission.js";
 import { readIdleSleepSafety, type IdleSleepDrainStatus } from "../services/idle-sleep-safety.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "./helpers/without-agent-session-fence.js";
 
 const now = Date.UTC(2020, 0, 1);
 const ownerId = "d0b833f4-4098-42de-8420-1907f3aa4895";
@@ -121,8 +122,16 @@ if (!support.supported) console.warn(`Skipping issue schedule Postgres tests: ${
         if (kind === "changed_owner") await db.update(agents).set({ companyId: f.companyId }).where(eq(agents.id, other.agentId));
         await db.update(issues).set({ unblockDescriptor: { ...f.descriptor, owner: { agentId: other.agentId } } }).where(eq(issues.id, f.issue.id));
       }
-      if (kind === "foreign_receipt") await db.update(agentWakeupRequests).set({ companyId: (await seed()).companyId }).where(eq(agentWakeupRequests.id, f.wake.id));
-      if (kind === "foreign_run") await db.update(heartbeatRuns).set({ companyId: (await seed()).companyId }).where(eq(heartbeatRuns.id, f.runId));
+      if (kind === "foreign_receipt") {
+        const foreignCompanyId = (await seed()).companyId;
+        await withoutAgentSessionFence(db, (tx) =>
+          tx.update(agentWakeupRequests).set({ companyId: foreignCompanyId }).where(eq(agentWakeupRequests.id, f.wake.id)));
+      }
+      if (kind === "foreign_run") {
+        const foreignCompanyId = (await seed()).companyId;
+        await withoutAgentSessionFence(db, (tx) =>
+          tx.update(heartbeatRuns).set({ companyId: foreignCompanyId }).where(eq(heartbeatRuns.id, f.runId)));
+      }
       if (kind === "wrong_issue") await db.update(agentWakeupRequests).set({ payload: { ...f.wake.payload, issueId: randomUUID() } }).where(eq(agentWakeupRequests.id, f.wake.id));
       if (kind === "wrong_run_issue") await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: randomUUID() } }).where(eq(heartbeatRuns.id, f.runId));
       if (kind === "missing_run") await db.update(agentWakeupRequests).set({ runId: null }).where(eq(agentWakeupRequests.id, f.wake.id));

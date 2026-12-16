@@ -275,6 +275,23 @@ export const resetAgentSessionSchema = z.object({
 
 export type ResetAgentSession = z.infer<typeof resetAgentSessionSchema>;
 
+export const resetAgentSessionsBatchSchema = z
+  .object({
+    requestId: z.string().uuid(),
+    clientCreatedAt: z.string().datetime({ offset: true }),
+    taskKeys: z.array(z.string().uuid()).length(10),
+    expectedTaskSessionIds: z.array(z.string().uuid()).length(10),
+    expectedSessionDisplayIds: z.array(z.string().min(1)).length(10),
+    expectedLifecycleVersion: z.number().int().nonnegative(),
+    expectedStatus: z.literal("paused"),
+    expectedLifecycleState: z.literal("paused"),
+    expectedRuntimeSessionId: z.string().min(1).nullable(),
+    expectedSessionResetEpoch: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type ResetAgentSessionsBatch = z.infer<typeof resetAgentSessionsBatchSchema>;
+
 export const testAdapterEnvironmentSchema = z.object({
   runner: z.enum(["auto", "paperclip", "legacy"]).optional(),
   aiConnection: aiConnectionBindingSchema.optional(),

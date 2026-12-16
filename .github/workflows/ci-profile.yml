@@ -34,6 +34,7 @@ jobs:
       - name: Export selected complete CI attempt
         env:
           GH_TOKEN: ${{ github.token }}
+          TRUSTED_PROFILE_SHA: ${{ github.sha }}
           HONEYCOMB_CI_API_KEY: ${{ secrets.HONEYCOMB_CI_API_KEY }}
           HONEYCOMB_CI_DATASET: paperclip-ci
           HONEYCOMB_TEAM: paperclip

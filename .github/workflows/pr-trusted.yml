@@ -22,7 +22,9 @@ concurrency:
 
 jobs:
   gate:
-    uses: paperclipai/paperclip/.github/workflows/ci-routing.yml@master
+    # Pin the transitively called routing workflow to the reviewed immutable
+    # trusted-workflow release commit in this repository; never float on a branch.
+    uses: marensius/paperclip/.github/workflows/ci-routing.yml@63e9a243fc6636c36a9a93d2ff43b0f19143e82d
 
   policy:
     needs: [gate]

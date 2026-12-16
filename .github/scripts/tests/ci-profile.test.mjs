@@ -186,7 +186,7 @@ test("label alone cannot authorize outsiders, bots, stale revisions or outsider 
   assert.equal(associatedProfilePr(run, [pr], []), undefined);
 });
 
-test("profiling uses only infrastructure CODEOWNERS resolved at trusted master", () => {
+test("profiling uses only infrastructure CODEOWNERS resolved at a pinned trusted revision", () => {
   const source = '.github/** @owner @second\ndoc/** @outsider\n';
   assert.deepEqual(ciOwners(source), ["owner", "second"]);
   for (const invalid of ['', '.github/**', '.github/** @org/team', '.github/** @owner\n/.github/** @other']) {
@@ -194,14 +194,15 @@ test("profiling uses only infrastructure CODEOWNERS resolved at trusted master",
   }
   const endpoints = [];
   const sha = "a".repeat(40);
-  assert.deepEqual(trustedOwnerIds((endpoint) => {
+  const get = (endpoint) => {
     endpoints.push(endpoint);
-    if (endpoint.endsWith('git/ref/heads/master')) return { object: { sha } };
     if (endpoint.endsWith(`CODEOWNERS?ref=${sha}`)) return { encoding: 'base64', content: Buffer.from(source).toString('base64') };
     return { id: endpoint === '/users/owner' ? 123 : 456, type: 'User' };
-  }), [123, 456]);
+  };
+  assert.throws(() => trustedOwnerIds(get), /pinned trusted CODEOWNERS revision/);
+  assert.throws(() => trustedOwnerIds(get, "master"), /pinned trusted CODEOWNERS revision/);
+  assert.deepEqual(trustedOwnerIds(get, sha), [123, 456]);
   assert.deepEqual(endpoints, [
-    '/repos/paperclipai/paperclip/git/ref/heads/master',
     `/repos/paperclipai/paperclip/contents/.github/CODEOWNERS?ref=${sha}`, '/users/owner', '/users/second',
   ]);
 });
@@ -336,8 +337,62 @@ test("workflow exporter runs trusted code and keeps keys out of the PR jobs", ()
   assert.equal(pr.match(/path: \.ci-profile\/\*\.ndjson\n {10}include-hidden-files: true/g).length, 9);
   const routing = readFileSync(new URL("../../workflows/ci-routing.yml", import.meta.url), "utf8");
   assert.match(routing, /PROFILE_CI: \$\{\{ steps.profile.outputs.profile_ci \}\}/);
-  assert.match(routing, /\/git\/ref\/heads\/master/);
-  assert.match(routing, /authorize\.mjs\?ref=\$TRUSTED_PROFILE_SHA/);
+  assert.doesNotMatch(routing, /\/git\/ref\/heads\/master/);
+  assert.doesNotMatch(routing, /contents\/scripts\/ci-profile\/authorize\.mjs/);
+  assert.match(routing, /TRUSTED_PROFILE_SHA="[0-9a-f]{40}"/);
+  const vendored = routing.match(/cat > "\$RUNNER_TEMP\/ci-profile-authorize\.mjs" <<'([A-Z_]+)'\n([\s\S]*?)\n {10}\1\n/);
+  assert.ok(vendored, "routing workflow must vendor the authorization helper inline");
+  const helper = vendored[2].split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  const authorize = readFileSync(new URL("../../../scripts/ci-profile/authorize.mjs", import.meta.url), "utf8");
+  assert.equal(helper, authorize.trimEnd());
+  const exporter = readFileSync(new URL("../../workflows/ci-profile.yml", import.meta.url), "utf8");
+  assert.match(exporter, /TRUSTED_PROFILE_SHA: \$\{\{ github\.sha \}\}/);
+});
+
+test("trusted PR CI pins an immutable workflow release and rejects mutable helper selection", () => {
+  const pr = readFileSync(new URL("../../workflows/pr.yml", import.meta.url), "utf8");
+  const trusted = readFileSync(new URL("../../workflows/pr-trusted.yml", import.meta.url), "utf8");
+  const routing = readFileSync(new URL("../../workflows/ci-routing.yml", import.meta.url), "utf8");
+  const authorize = readFileSync(new URL("../../../scripts/ci-profile/authorize.mjs", import.meta.url), "utf8");
+  const trustedReleaseSha = "9680a543d791178c14d519a1afb1b689fcdf1e7c";
+  const routingReleaseSha = "63e9a243fc6636c36a9a93d2ff43b0f19143e82d";
+  const bindsImmutableRelease = ({ prSource, trustedSource, routingSource, authorizeSource }) => {
+    assert.match(prSource, new RegExp(`^\\s+uses: marensius/paperclip/\\.github/workflows/pr-trusted\\.yml@${trustedReleaseSha}\\s*$`, "m"));
+    assert.match(trustedSource, new RegExp(`^\\s+uses: marensius/paperclip/\\.github/workflows/ci-routing\\.yml@${routingReleaseSha}\\s*$`, "m"));
+    assert.doesNotMatch(prSource, /@(?:master|main|refs\/heads\/)/);
+    assert.doesNotMatch(trustedSource, /ci-routing\.yml@(?:master|main|refs\/heads\/)/);
+    assert.doesNotMatch(routingSource, /git\/ref\/heads\/master/);
+    assert.doesNotMatch(routingSource, /contents\/scripts\/ci-profile\/authorize\.mjs/);
+    assert.match(routingSource, /TRUSTED_PROFILE_SHA="[0-9a-f]{40}"/);
+    const vendored = routingSource.match(/cat > "\$RUNNER_TEMP\/ci-profile-authorize\.mjs" <<'([A-Z_]+)'\n([\s\S]*?)\n {10}\1\n/);
+    assert.ok(vendored, "routing workflow must vendor the authorization helper inline");
+    const helper = vendored[2].split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+    assert.equal(helper, authorizeSource.trimEnd());
+  };
+  bindsImmutableRelease({
+    prSource: pr,
+    trustedSource: trusted,
+    routingSource: routing,
+    authorizeSource: authorize,
+  });
+  const mutableCases = [
+    { prSource: pr.replace(/pr-trusted\.yml@[0-9a-f]{40}/, "pr-trusted.yml@master") },
+    { trustedSource: trusted.replace(/ci-routing\.yml@[0-9a-f]{40}/, "ci-routing.yml@master") },
+    { routingSource: routing.replace(/export TRUSTED_PROFILE_SHA="[0-9a-f]{40}"/, 'export TRUSTED_PROFILE_SHA="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)"') },
+    { routingSource: routing.replace("CI_PROFILE_AUTHORIZE_EOF", "CI_PROFILE_AUTHORIZE_EOF\n          # mutated") },
+    { authorizeSource: authorize.replace("const repositoryId = 1170821064;", "const repositoryId = 1;") },
+    { prSource: pr.replace(trustedReleaseSha, "3419a538b43693943e95ec15dff04e58e9854800") },
+    { trustedSource: trusted.replace(routingReleaseSha, "3419a538b43693943e95ec15dff04e58e9854800") },
+  ];
+  for (const mutated of mutableCases) {
+    assert.throws(() => bindsImmutableRelease({
+      prSource: pr,
+      trustedSource: trusted,
+      routingSource: routing,
+      authorizeSource: authorize,
+      ...mutated,
+    }));
+  }
 });
 
 test("artifact parsing never extracts paths or executes files and rejects oversized records", () => {

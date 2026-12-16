@@ -21,6 +21,7 @@ import {
   issues, nativeRunFinalizations, nativeRunResults, completionContracts, environmentLeases, environments, issueRelations, issueTreeHolds, issueTreeHoldMembers,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "../__tests__/helpers/without-agent-session-fence.js";
 import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "./adapter-execution-control.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "./conversation-continuation.js";
@@ -377,8 +378,11 @@ const support = await getEmbeddedPostgresTestSupport();
     }).where(eq(agentWakeupRequests.id, queueId));
     if (kind === "wrong_run") await db.update(agentWakeupRequests).set({ runId: f.sourceRunId })
       .where(eq(agentWakeupRequests.id, queueId));
-    if (kind === "wrong_company") await db.update(agentWakeupRequests).set({ companyId: (await seed()).companyId })
-      .where(eq(agentWakeupRequests.id, queueId));
+    if (kind === "wrong_company") {
+      const wrongCompanyId = (await seed()).companyId;
+      await withoutAgentSessionFence(db, (tx) => tx.update(agentWakeupRequests).set({ companyId: wrongCompanyId })
+        .where(eq(agentWakeupRequests.id, queueId)));
+    }
     if (kind === "discarded") await db.update(issueComments).set({ deletedAt: new Date() })
       .where(eq(issueComments.id, f.commentId));
     const result = buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.issueId,

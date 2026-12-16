@@ -7,6 +7,7 @@ import {
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "../../__tests__/helpers/without-agent-session-fence.js";
 import { createHeartbeatAgentStatus, settledAgentWorkCondition } from "./agent-status.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -214,9 +215,14 @@ describePostgres("heartbeat agent status", () => {
   it("does not read another company's run as the agent's outcome", async () => {
     const own = await seed();
     const other = await seed("failed");
-    await db.update(heartbeatRuns).set({ agentId: own.agentId }).where(eq(heartbeatRuns.id, other.runId));
-    expect(await reconcile()).toContain(own.agentId);
-    expect((await agent(own.agentId)).status).toBe("idle");
+    await withoutAgentSessionFence(db, (tx) =>
+      tx.update(heartbeatRuns).set({ agentId: own.agentId }).where(eq(heartbeatRuns.id, other.runId)));
+    try {
+      expect(await reconcile()).toContain(own.agentId);
+      expect((await agent(own.agentId)).status).toBe("idle");
+    } finally {
+      await db.update(heartbeatRuns).set({ agentId: other.agentId }).where(eq(heartbeatRuns.id, other.runId));
+    }
   });
 
   it("bounds each recovery pass and leaves the next batch eligible", async () => {

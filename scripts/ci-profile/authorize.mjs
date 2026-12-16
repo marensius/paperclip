@@ -22,9 +22,8 @@ export function ciOwners(contents) {
 }
 
 export function trustedOwnerIds(get = getGithub, trustedSha) {
-  const sha = trustedSha || get(`/repos/${repository}/git/ref/heads/master`).object.sha;
-  if (!/^[a-f\d]{40}$/.test(sha)) throw new Error("Invalid trusted CODEOWNERS revision");
-  const file = get(`/repos/${repository}/contents/.github/CODEOWNERS?ref=${sha}`);
+  if (!/^[a-f\d]{40}$/.test(trustedSha || "")) throw new Error("A pinned trusted CODEOWNERS revision is required");
+  const file = get(`/repos/${repository}/contents/.github/CODEOWNERS?ref=${trustedSha}`);
   if (file.encoding !== "base64") throw new Error("Cannot read trusted CODEOWNERS");
   return ciOwners(Buffer.from(file.content, "base64").toString("utf8")).map((login) => {
     const user = get(`/users/${login}`);

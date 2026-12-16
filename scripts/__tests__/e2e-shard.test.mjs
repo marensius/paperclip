@@ -30,10 +30,10 @@ function readTrustedPrWorkflow() {
   const caller = readFileSync(prCallerWorkflow, "utf8");
   assert.match(
     caller,
-    /^\s+uses: paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@(?:master|[0-9a-f]{40})\s*$/m,
-    "pr.yml must call the trusted workflow from CODEOWNERS-protected master or an immutable upstream commit SHA",
+    /^\s+uses: marensius\/paperclip\/\.github\/workflows\/pr-trusted\.yml@[0-9a-f]{40}\s*$/m,
+    "pr.yml must call the trusted workflow from an immutable reviewed release commit",
   );
-  // Validate proposed workflow changes locally; CI executes the pinned upstream revision.
+  // Validate proposed workflow changes locally; CI executes the pinned release commit.
   return readFileSync(trustedPrWorkflow, "utf8");
 }
 
@@ -158,7 +158,7 @@ test("shard arguments are validated", () => {
   }
 });
 
-test("pr.yml calls the trusted PR workflow from master or an immutable upstream commit", () => {
+test("pr.yml calls the trusted PR workflow from an immutable release commit", () => {
   assert.ok(readTrustedPrWorkflow().length > 0);
 });
 
@@ -222,7 +222,11 @@ test("runner selection has reserved AWS capacity and executes metadata checks on
 test("the trusted PR workflow limits full CI to merge-relevant stack layers", () => {
   const workflow = readFileSync(trustedPrWorkflow, "utf8");
   const jobs = readWorkflowJobs(workflow);
-  assert.match(jobs.get("gate"), /uses: paperclipai\/paperclip\/\.github\/workflows\/ci-routing\.yml@master/);
+  assert.match(
+    jobs.get("gate"),
+    /uses: marensius\/paperclip\/\.github\/workflows\/ci-routing\.yml@[0-9a-f]{40}\s*$/m,
+    "the trusted PR workflow must pin its transitive routing workflow to an immutable release commit",
+  );
   const gate = readWorkflowJobs(readFileSync(routingWorkflow, "utf8")).get("gate");
 
   assert.match(gate, /^ {6}full_ci: \$\{\{ steps\.scope\.outputs\.full_ci \}\}$/m);

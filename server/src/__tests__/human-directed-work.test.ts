@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRuns, agentWakeupRequests, issues, projects } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { withoutAgentSessionFence } from "./helpers/without-agent-session-fence.js";
 import { createPostgresWatchdogAdapter } from "../modules/active-run-watchdog/adapters/postgres.js";
 import { issueService } from "../services/issues.js";
 import { authorizationService } from "../services/authorization.js";
@@ -155,7 +156,10 @@ const support = await getEmbeddedPostgresTestSupport();
       // Existing foreign keys require a real company for the cross-company case.
       const badCompany = patch.companyId;
       if (badCompany) await db.insert(companies).values({ id: badCompany, name: badCompany });
-      await db.update(agentWakeupRequests).set(patch).where(eq(agentWakeupRequests.id, coalesced.id));
+      const updateWake = (runner: typeof db) => runner.update(agentWakeupRequests).set(patch)
+        .where(eq(agentWakeupRequests.id, coalesced.id));
+      if ("companyId" in patch || "agentId" in patch) await withoutAgentSessionFence(db, updateWake);
+      else await updateWake(db);
       expect(await resolve(f, issue, current.run.id)).not.toHaveProperty("humanDirectedIssueId");
       await db.update(agentWakeupRequests).set({ status: "coalesced", requestedByActorType: "user",
         requestedByActorId: "owner", idempotencyKey: null, payload: { issueId: issue.id, _paperclipWakeContext: { source: "issue.update" } },
