@@ -66,6 +66,16 @@ import { isSecretProviderClientError } from "../secrets/types.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
 import { logActivity } from "./activity-log.js";
+import {
+  activeFencedTransactionFor,
+  fencedClaudeOAuthUserSecretStatus,
+  fencedCompanySecretMetadata,
+  fencedCreateManagedLocalSecret,
+  fencedEnsureClaudeOAuthDefinition,
+  fencedReplaceAgentSecretBindings,
+  fencedReplaceAgentUserSecretDeclarations,
+  fencedUserSecretDefinition,
+} from "./fenced-config-db.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a
 // `local_encrypted` secret can ever name a Codex account-home directory. A
 // create or a rotate that writes a new `local_encrypted` value runs inside
@@ -1022,6 +1032,12 @@ export function secretService(db: Db | DbTransaction) {
     definitionId: string,
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
+    const active = activeFencedTransactionFor(db);
+    if (active && active.fence.companyId === companyId) {
+      return await fencedUserSecretDefinition(db as unknown as Db, companyId, active.fence.agentId, {
+        definitionId,
+      }) as unknown as UserSecretDefinitionRow | null;
+    }
     return source
       .select()
       .from(userSecretDefinitions)
@@ -1037,6 +1053,12 @@ export function secretService(db: Db | DbTransaction) {
     key: string,
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
+    const active = activeFencedTransactionFor(db);
+    if (active && active.fence.companyId === companyId) {
+      return await fencedUserSecretDefinition(db as unknown as Db, companyId, active.fence.agentId, {
+        key,
+      }) as unknown as UserSecretDefinitionRow | null;
+    }
     return source
       .select()
       .from(userSecretDefinitions)
@@ -1216,6 +1238,15 @@ export function secretService(db: Db | DbTransaction) {
     secretId: string,
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
+    const active = activeFencedTransactionFor(db);
+    if (active && active.fence.companyId === companyId) {
+      const metadata = await fencedCompanySecretMetadata(db as unknown as Db, companyId, active.fence.agentId, secretId);
+      if (!metadata) throw notFound("Secret not found");
+      if (metadata.status === "deleted") throw notFound("Secret not found");
+      if (metadata.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+      if (metadata.scope !== "company") throw unprocessable("Secret references require company-scoped secrets");
+      return metadata as unknown as typeof companySecrets.$inferSelect;
+    }
     const secret = await getById(secretId, source);
     if (!secret) throw notFound("Secret not found");
     if (secret.status === "deleted") throw notFound("Secret not found");
@@ -2065,6 +2096,38 @@ export function secretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
+    const active = activeFencedTransactionFor(db);
+    if (active && active.fence.companyId === companyId) {
+      const key = normalizeSecretKey(input.key);
+      if (!key) throw unprocessable("Secret key is required");
+      const provider = getSecretProvider("local_encrypted");
+      const prepared = await provider.createSecret({
+        value: input.value,
+        externalRef: null,
+        providerConfig: null,
+        context: { companyId, secretKey: key, secretName: input.name, version: 1 },
+      });
+      try {
+        const created = await fencedCreateManagedLocalSecret(db as unknown as Db, {
+          companyId,
+          agentId: active.fence.agentId,
+          name: input.name,
+          key,
+          material: prepared.material as Record<string, unknown>,
+          valueSha256: prepared.valueSha256,
+          fingerprintSha256: prepared.fingerprintSha256 ?? prepared.valueSha256,
+          description: input.description ?? null,
+          createdByAgentId: actor?.agentId ?? null,
+          createdByUserId: actor?.userId ?? null,
+        });
+        return created as unknown as typeof companySecrets.$inferSelect;
+      } catch (error) {
+        const code = (error as { code?: string })?.code
+          ?? (error as { cause?: { code?: string } })?.cause?.code;
+        if (code === "23505") throw conflict(`Secret already exists: ${input.name}`);
+        throw error;
+      }
+    }
     const existing = await getByName(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key);
@@ -3221,6 +3284,16 @@ export function secretService(db: Db | DbTransaction) {
     companyId: string,
     actor?: { userId?: string | null; agentId?: string | null },
   ): Promise<UserSecretDefinitionRow> {
+    const active = activeFencedTransactionFor(db);
+    if (active && active.fence.companyId === companyId) {
+      const row = await fencedEnsureClaudeOAuthDefinition(
+        db as unknown as Db, companyId, active.fence.agentId, actor,
+      ) as unknown as UserSecretDefinitionRow;
+      if (!isCompatibleClaudeOAuthDefinition(row)) {
+        throw conflict(CLAUDE_OAUTH_DEFINITION_CONFLICT);
+      }
+      return row;
+    }
     const existing = await getUserSecretDefinitionByKey(companyId, CLAUDE_CODE_OAUTH_DEFINITION.key);
     if (existing) {
       if (!isCompatibleClaudeOAuthDefinition(existing)) {
@@ -3365,6 +3438,12 @@ export function secretService(db: Db | DbTransaction) {
     companyId: string,
     ownerUserId: string,
   ): Promise<{ secretId: string; latestVersion: number } | null> {
+    const active = activeFencedTransactionFor(db);
+    if (active && active.fence.companyId === companyId) {
+      return await fencedClaudeOAuthUserSecretStatus(
+        db as unknown as Db, companyId, active.fence.agentId, ownerUserId,
+      );
+    }
     const definition = await getUserSecretDefinitionByKey(companyId, CLAUDE_CODE_OAUTH_DEFINITION.key);
     if (!definition || !isCompatibleClaudeOAuthDefinition(definition)) return null;
     const existing = await getUserSecretValue({ companyId, ownerUserId, definitionId: definition.id });
@@ -4173,6 +4252,30 @@ export function secretService(db: Db | DbTransaction) {
       }
 
       const pathPrefix = target.pathPrefix ?? "env";
+      const active = activeFencedTransactionFor(db);
+      if (
+        active
+        && active.fence.companyId === companyId
+        && target.targetType === "agent"
+        && target.targetId === active.fence.agentId
+      ) {
+        await fencedReplaceAgentUserSecretDeclarations(
+          db as unknown as Db,
+          companyId,
+          target.targetId,
+          normalizedRefs.map((ref) => ({
+            definitionId: ref.definitionId,
+            configPath: ref.configPath,
+            envKey: ref.envKey,
+            versionSelector: String(ref.versionSelector),
+            required: ref.required,
+            allowMissingOverride: ref.allowMissingOverride,
+            label: ref.label,
+          })),
+          { replaceAll: options?.replaceAll, pathPrefix },
+        );
+        return normalizedRefs;
+      }
       const writeDeclarations = async (executor: SecretBindingDb) => {
         if (options?.replaceAll) {
           await executor
@@ -4822,6 +4925,22 @@ export function secretService(db: Db | DbTransaction) {
       }
 
       const pathPrefixes = [...new Set(normalizedRefs.map((ref) => ref.configPath.split(".")[0]))];
+      const active = activeFencedTransactionFor(db);
+      if (
+        active
+        && active.fence.companyId === companyId
+        && target.targetType === "agent"
+        && target.targetId === active.fence.agentId
+      ) {
+        await fencedReplaceAgentSecretBindings(
+          db as unknown as Db,
+          companyId,
+          target.targetId,
+          normalizedRefs,
+          { replaceAll: options?.replaceAll, pathPrefixes },
+        );
+        return normalizedRefs;
+      }
 
       await db.transaction(async (tx) => {
         if (options?.replaceAll) {

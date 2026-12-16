@@ -260,6 +260,17 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
 const dedicatedDbFactories = new WeakMap<object, () => Db>();
 const clientAliases = new WeakMap<object, object>();
 
+/** Resolve a facade/proxy back to the root client it was adopted from. */
+export function resolveDatabaseClientIdentity<T extends Db>(db: T): T {
+  let current = db as unknown as object;
+  const seen = new Set<object>();
+  while (clientAliases.has(current) && !seen.has(current)) {
+    seen.add(current);
+    current = clientAliases.get(current)!;
+  }
+  return current as unknown as T;
+}
+
 /**
  * Register `facade` as a transparent identity over `owner` for the private
  * client capabilities (work signals, dedicated connections, liveness pool).
@@ -267,11 +278,12 @@ const clientAliases = new WeakMap<object, object>();
  * connection lifecycle identity.
  */
 export function adoptDatabaseClientIdentity<T extends Db>(facade: T, owner: Db): T {
-  adoptDatabaseWorkSignals(facade, owner);
-  clientAliases.set(facade, owner);
-  const dedicated = dedicatedDbFactories.get(owner);
+  const canonicalOwner = resolveDatabaseClientIdentity(owner);
+  adoptDatabaseWorkSignals(facade, canonicalOwner);
+  clientAliases.set(facade, canonicalOwner);
+  const dedicated = dedicatedDbFactories.get(canonicalOwner);
   if (dedicated) dedicatedDbFactories.set(facade, dedicated);
-  const livenessFactory = livenessDbFactories.get(owner);
+  const livenessFactory = livenessDbFactories.get(canonicalOwner);
   if (livenessFactory) livenessDbFactories.set(facade, livenessFactory);
   return facade;
 }
@@ -295,7 +307,7 @@ const LIVENESS_POOL_MAX_CONNECTIONS = 2;
 /** The private liveness pool for a `createDb` client; other clients (test
  * doubles, transactions) are returned unchanged. */
 export function livenessDb(db: Db): Db {
-  const canonical = (clientAliases.get(db as unknown as object) as Db | undefined) ?? db;
+  const canonical = resolveDatabaseClientIdentity(db);
   const existing = livenessDbs.get(canonical);
   if (existing) return existing;
   const factory = livenessDbFactories.get(canonical);
@@ -308,7 +320,7 @@ export function livenessDb(db: Db): Db {
 /** Ends the liveness pool if one was created. The ended pool stays cached, so
  * a late renewal fails like a query on the ended primary pool. */
 export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<void> {
-  const canonical = (clientAliases.get(db as unknown as object) as Db | undefined) ?? db;
+  const canonical = resolveDatabaseClientIdentity(db);
   await livenessDbs.get(canonical)?.$client.end({ timeout: timeoutSeconds });
 }
 

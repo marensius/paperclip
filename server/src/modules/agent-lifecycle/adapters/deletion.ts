@@ -18,20 +18,20 @@ export async function purgeAgent(db: Db, effects: LifecycleEffects, id: string) 
   const { getById, normalizeAgentRow } = agentRecordQueries(db);
   const existing = await getById(id);
   if (!existing) return null;
-  // S6: run every refusal check before the irreversible fenced delete so a
-  // denied purge never removes protected rows.
   assertPurgeableAgent(existing);
-  await effects.assertPurgePreflight(db, existing.companyId, id);
-  await effects.deleteProtectedDependencies(db, existing.companyId, id);
+  // S6: protected and ordinary dependency deletes share one fence-locked
+  // transaction. All refusal checks run before any delete can commit, and any
+  // later failure rolls the whole purge back atomically.
   return effects.transaction(db, existing.companyId, async tx => {
     const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
     if (!agent) return null;
     assertPurgeableAgent(agent);
     await effects.assertPurgePreflight(tx, agent.companyId, id);
+    await effects.deleteProtectedDependencies(tx, agent.companyId, id);
     await effects.deleteDependencies(tx, agent.companyId, id);
     const [deleted] = await tx.delete(agents).where(and(
       eq(agents.id, id), inArray(agents.lifecycleState, ["terminated", "rejected"]),
     )).returning();
     return deleted ? normalizeAgentRow(deleted) : null;
-  });
+  }, { fence: { companyId: existing.companyId, agentId: id } });
 }

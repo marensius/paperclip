@@ -1,4 +1,4 @@
-import { ensureFencedParticipantAwareDb } from "./fenced-participant-pool.js";
+import { ensureFencedParticipantAwareDb, getSharedFencedParticipantPool } from "./fenced-participant-pool.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness } from "./fresh-workspace-continuation.js";
@@ -806,7 +806,7 @@ export function heartbeatService(
   rawDb: Db,
   options: HeartbeatServiceOptions = {},
 ) {
-  const db = ensureFencedParticipantAwareDb(rawDb);
+  const db = getSharedFencedParticipantPool() ? ensureFencedParticipantAwareDb(rawDb) : rawDb;
   const { finalizeAgentStatus } = createHeartbeatAgentStatus(db);
   const {
     getAgent,
@@ -1515,8 +1515,9 @@ export function heartbeatService(
   const taskWatchdogs = taskWatchdogService(db, { enqueueWakeup });
   async function getAgentInvokability(
     agent: typeof agents.$inferSelect | null | undefined,
+    executor: Db = db,
   ) {
-    return evaluateAgentInvokabilityFromDb(db, agent);
+    return evaluateAgentInvokabilityFromDb(executor, agent);
   }
 
   const {

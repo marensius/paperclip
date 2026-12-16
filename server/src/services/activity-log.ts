@@ -14,6 +14,7 @@ import { sanitizeRecord } from "../redaction.js";
 import { logger } from "../middleware/logger.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { activeFencedTransactionFor, fencedInstanceCensorUsernameFlag } from "./fenced-config-db.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
@@ -72,9 +73,10 @@ export interface LogActivityInput {
 
 
 export async function createActivityDetailsRedactor(db: Db) {
-  const currentUserRedactionOptions = {
-    enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
-  };
+  const enabled = activeFencedTransactionFor(db)
+    ? await fencedInstanceCensorUsernameFlag(db)
+    : (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs;
+  const currentUserRedactionOptions = { enabled };
   return (details: Record<string, unknown> | null) => (
     details ? redactCurrentUserValue(sanitizeRecord(details), currentUserRedactionOptions) : null
   );

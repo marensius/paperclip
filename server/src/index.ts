@@ -458,10 +458,21 @@ async function startServerWithDatabaseTeardown(
     | { mode: "embedded-postgres"; dataDir: string; port: number };
   assertCloudDatabaseContract();
   if (config.databaseUrl) {
-    const migrationDecision = await resolveMigrationConnectionString({
-      databaseUrl: config.databaseUrl,
-      databaseMigrationUrl: config.databaseMigrationUrl,
-    });
+    let migrationDecision: Awaited<ReturnType<typeof resolveMigrationConnectionString>> = null;
+    try {
+      migrationDecision = await resolveMigrationConnectionString({
+        databaseUrl: config.databaseUrl,
+        databaseMigrationUrl: config.databaseMigrationUrl,
+      });
+    } catch (error) {
+      // A connection-level probe failure is not a role verdict; the migration
+      // pipeline below reports the unreachable database. Fail-closed role
+      // rejections are application errors and propagate unchanged.
+      const code = (error as { code?: string })?.code;
+      if (!["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNRESET"].includes(code ?? "")) {
+        throw error;
+      }
+    }
     const migrationUrl = migrationDecision?.migrationUrl ?? config.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
   
@@ -698,7 +709,9 @@ async function startServerWithDatabaseTeardown(
       logger.error("Configured PAPERCLIP_FENCED_DATABASE_URL did not authenticate as paperclip_fenced; fence_support remains false");
     }
   }
-  db = ensureFencedParticipantAwareDb(db);
+  if (configuredFencedParticipantPool && fencedParticipantPoolReady) {
+    db = ensureFencedParticipantAwareDb(db);
+  }
   
   // A claimed warm-pool stack may restart while its provider environment still
   // names the pool host. Restore the signed, durable identity before Better

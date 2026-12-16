@@ -2876,6 +2876,52 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
 
       const outcome = await fencedTransaction(db, { companyId: agent.companyId, agentId }, async (tx, fence) => {
+          const [lockedAgent] = await tx
+            .select()
+            .from(agents)
+            .where(and(eq(agents.id, agentId), eq(agents.companyId, agent.companyId)))
+            .limit(1);
+          if (
+            !lockedAgent
+            || (fence.authoritative && (fence.terminatedAt !== null || lockedAgent.lifecycleVersion !== fence.lifecycleVersion))
+          ) {
+            if (caseRequest) return { kind: "skipped" as const };
+            throw conflict("Agent changed state while acquiring the session fence", {
+              status: lockedAgent?.status ?? null,
+              reason: "agent_state_changed",
+            });
+          }
+          const lockedInvokability = await getAgentInvokability(
+            isAgentAwaitingSetup(lockedAgent) ? { ...lockedAgent, status: "idle" } : lockedAgent,
+            tx,
+          );
+          if (!lockedInvokability.invokable) {
+            if (caseRequest) return { kind: "skipped" as const };
+            if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
+              await tx.insert(agentWakeupRequests).values({
+                ...durableReceiptFields,
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason: "agent.not_invokable",
+                payload,
+                status: "skipped",
+                error: lockedInvokability.message,
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+                finishedAt: new Date(),
+              });
+              return { kind: "skipped" as const };
+            }
+            throw conflict(lockedInvokability.message, {
+              status: lockedAgent.status,
+              reason: lockedInvokability.reason,
+              invalidOrgChain: lockedInvokability.invalidOrgChain,
+              ...lockedInvokability.details,
+            });
+          }
           await tx.execute(
             sql`select id from issues where id = ${issueId} and company_id = ${agent.companyId} for update`,
           );
@@ -4567,7 +4613,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         .from(agents)
         .where(and(eq(agents.id, agentId), eq(agents.companyId, agent.companyId)))
         .limit(1);
-      if (!lockedAgent || fence.terminatedAt !== null || lockedAgent.lifecycleVersion !== fence.lifecycleVersion) {
+      if (
+        !lockedAgent
+        || (fence.authoritative && (fence.terminatedAt !== null || lockedAgent.lifecycleVersion !== fence.lifecycleVersion))
+      ) {
         if (caseRequest) return { kind: "skipped" as const };
         throw conflict("Agent changed state while acquiring the session fence", {
           status: lockedAgent?.status ?? null,
@@ -4576,6 +4625,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       const lockedInvokability = await getAgentInvokability(
         isAgentAwaitingSetup(lockedAgent) ? { ...lockedAgent, status: "idle" } : lockedAgent,
+        tx,
       );
       if (!lockedInvokability.invokable) {
         if (caseRequest) return { kind: "skipped" as const };

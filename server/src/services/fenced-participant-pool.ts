@@ -32,6 +32,8 @@ export type LockedAgentSessionFence = {
   sessionWriteGuard: string;
   terminatedAt: Date | string | null;
   nonce: string;
+  /** False only for the legacy test-double/mock rollback path where no real agent row could be read. */
+  authoritative: boolean;
 };
 
 export type FenceTarget = {
@@ -232,6 +234,7 @@ export async function lockAgentSessionFence(
     sessionWriteGuard: row.session_write_guard,
     terminatedAt: row.terminated_at ?? null,
     nonce,
+    authoritative: true,
   };
 }
 
@@ -283,6 +286,10 @@ async function isLegacySuperuserDb(db: Db): Promise<boolean> {
   const key = db as unknown as object;
   let pending = legacySuperuserCache.get(key);
   if (!pending) {
+    // Unit-test doubles and in-memory facades have no Postgres execute(). They
+    // are not production database clients; preserve the legacy rollback path
+    // for them instead of issuing a query that cannot exist.
+    if (typeof (db as { execute?: unknown }).execute !== "function") return true;
     pending = db
       .execute<{ superuser: boolean }>(sql`
         select coalesce((select rolsuper from pg_roles where rolname = current_user), false) as superuser
@@ -292,6 +299,82 @@ async function isLegacySuperuserDb(db: Db): Promise<boolean> {
     legacySuperuserCache.set(key, pending);
   }
   return pending;
+}
+
+async function resolveLegacyFence(tx: Db, target: FenceTarget): Promise<LockedAgentSessionFence> {
+  const fallback: LockedAgentSessionFence = {
+    agentId: target.agentId ?? "",
+    companyId: target.companyId ?? "",
+    status: null,
+    lifecycleState: null,
+    lifecycleVersion: 0,
+    sessionResetEpoch: 0,
+    sessionWriteGuard: "observe",
+    terminatedAt: null,
+    nonce: "",
+    authoritative: false,
+  };
+  if (typeof (tx as { execute?: unknown }).execute !== "function") return fallback;
+  let companyId = target.companyId ?? null;
+  let agentId = target.agentId ?? null;
+  if (!companyId || !agentId) {
+    if (target.agentId) {
+      const rows = await tx.execute<{ company_id: string }>(sql`
+        select company_id::text as company_id from public.agents where id = ${target.agentId}::uuid limit 1
+      `);
+      if (rows[0]?.company_id) companyId = rows[0].company_id;
+    } else if (target.runId) {
+      const rows = await tx.execute<{ company_id: string; agent_id: string }>(sql`
+        select company_id::text as company_id, agent_id::text as agent_id
+        from public.heartbeat_runs where id = ${target.runId}::uuid limit 1
+      `);
+      if (rows[0]?.company_id && rows[0]?.agent_id) {
+        companyId = rows[0].company_id;
+        agentId = rows[0].agent_id;
+      }
+    } else if (target.wakeupId) {
+      const rows = await tx.execute<{ company_id: string; agent_id: string }>(sql`
+        select company_id::text as company_id, agent_id::text as agent_id
+        from public.agent_wakeup_requests where id = ${target.wakeupId}::uuid limit 1
+      `);
+      if (rows[0]?.company_id && rows[0]?.agent_id) {
+        companyId = rows[0].company_id;
+        agentId = rows[0].agent_id;
+      }
+    }
+  }
+  if (!companyId || !agentId) return fallback;
+  const rows = await tx.execute<{
+    id: string;
+    company_id: string;
+    status: string | null;
+    lifecycle_state: string | null;
+    lifecycle_version: number | string;
+    session_reset_epoch: number | string;
+    session_write_guard: string;
+    terminated_at: Date | string | null;
+  }>(sql`
+    select id, company_id, status, lifecycle_state, lifecycle_version,
+           session_reset_epoch, session_write_guard,
+           case when lifecycle_state in ('terminated', 'rejected') then updated_at else null end as terminated_at
+    from public.agents
+    where id = ${agentId}::uuid and company_id = ${companyId}::uuid
+    for update
+  `);
+  const row = rows[0];
+  if (!row) return { ...fallback, agentId, companyId, authoritative: true };
+  return {
+    agentId: row.id,
+    companyId: row.company_id,
+    status: row.status,
+    lifecycleState: row.lifecycle_state,
+    lifecycleVersion: Number(row.lifecycle_version ?? 0),
+    sessionResetEpoch: Number(row.session_reset_epoch ?? 0),
+    sessionWriteGuard: row.session_write_guard,
+    terminatedAt: row.terminated_at ?? null,
+    nonce: "",
+    authoritative: true,
+  };
 }
 
 export async function fencedTransaction<T>(
@@ -334,18 +417,9 @@ export async function fencedTransaction<T>(
     }
     return db.transaction(async (transaction) => {
       const tx = transaction as unknown as Db;
-      const legacyFence: LockedAgentSessionFence = {
-        agentId: target.agentId ?? "",
-        companyId: target.companyId ?? "",
-        status: null,
-        lifecycleState: null,
-        lifecycleVersion: 0,
-        sessionResetEpoch: 0,
-        sessionWriteGuard: "observe",
-        terminatedAt: null,
-        nonce: "",
-      };
-      return fn(tx, legacyFence);
+      const legacyFence = await resolveLegacyFence(tx, target);
+      return fenceContext.run({ tx, fence: legacyFence, fenceTransactions: true }, () =>
+        fn(tx, legacyFence));
     });
   }
   const resolved = await resolveFenceTarget(db, target);

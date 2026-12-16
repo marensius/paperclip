@@ -55,7 +55,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { fencedTransaction, isRunEpochStale } from "../fenced-participant-pool.js";
+import { fencedTransaction, getSharedFencedParticipantPool, isRunEpochStale } from "../fenced-participant-pool.js";
 import {
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
   type HeartbeatRunStatusPhase,
@@ -1393,6 +1393,15 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
   ) {
     if (!wakeupRequestId) return;
+    if (!getSharedFencedParticipantPool()) {
+      await db
+        .update(agentWakeupRequests)
+        .set({ status, ...patch, updatedAt: new Date() })
+        // Reassignment revokes requests transactionally. Late execution settlement
+        // must not turn a revoked request back into authority for a later retry.
+        .where(and(eq(agentWakeupRequests.id, wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+      return;
+    }
     const [wake] = await db
       .select({ companyId: agentWakeupRequests.companyId, agentId: agentWakeupRequests.agentId })
       .from(agentWakeupRequests)

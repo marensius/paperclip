@@ -2,17 +2,24 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import {
+  agentApiKeys,
   agentRuntimeState,
+  agentSessionFenceCutovers,
   agentTaskSessions,
   agentWakeupRequests,
   agents,
   applicationInstances,
   companies,
+  companySecretBindings,
+  companySecrets,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
   subscribeDatabaseWork,
+  userCompanyPreferences,
+  userSecretDeclarations,
+  userSecretDefinitions,
   withDedicatedDbConnection,
   livenessDb,
 } from "@paperclipai/db";
@@ -26,6 +33,7 @@ import {
   createFencedParticipantPool,
   fencedTransaction,
   getFencedTransactionIdentity,
+  getSharedFencedParticipantPool,
   resetSharedFencedParticipantPoolForTests,
 } from "../services/fenced-participant-pool.js";
 import {
@@ -79,6 +87,18 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await adminDb.delete(agentWakeupRequests);
     await adminDb.delete(agentRuntimeState);
     await adminDb.delete(issues);
+    await adminDb.delete(agentApiKeys);
+    await adminDb.delete(companySecretBindings);
+    await adminDb.delete(userSecretDeclarations);
+    await adminDb.delete(userSecretDefinitions);
+    await adminDb.delete(companySecrets);
+    await adminDb.delete(userCompanyPreferences);
+    await adminDb.execute(sql`delete from public.budget_policies`);
+    await adminDb.execute(sql`delete from public.budget_incidents`);
+    await adminDb.execute(sql`delete from public.agent_config_revisions`);
+    await adminDb.execute(sql`delete from public.resource_lifecycle_events`);
+    await adminDb.execute(sql`delete from public.activity_log`);
+    await adminDb.execute(sql`delete from public.audit_log`).catch(() => undefined);
     await adminDb.delete(agents);
     await adminDb.delete(companies);
     await adminDb.delete(applicationInstances);
@@ -668,5 +688,483 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     expect(await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId))).toHaveLength(0);
     const runtime = await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, agentId)).then((rows) => rows[0]!);
     expect(runtime.sessionId).toBeNull();
+  });
+
+  it("runs S5 configuration updates under the fenced role with budget, secret metadata functions, lifecycle transitions and primary clearing", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const secondAgentId = randomUUID();
+    await adminDb.insert(agents).values({
+      id: secondAgentId,
+      companyId,
+      name: "Second S5 agent",
+      adapterType: "opencode_local",
+      status: "idle",
+      lifecycleState: "ready",
+      lifecycleVersion: 1,
+    });
+    const secretId = randomUUID();
+    await adminDb.insert(companySecrets).values({
+      id: secretId,
+      companyId,
+      key: `s5_company_${secretId}`,
+      name: `S5 company ${secretId}`,
+      provider: "local_encrypted",
+      status: "active",
+      scope: "company",
+      managedMode: "paperclip_managed",
+    });
+    const definitionId = randomUUID();
+    await adminDb.insert(userSecretDefinitions).values({
+      id: definitionId,
+      companyId,
+      key: `S5_USER_${definitionId}`,
+      name: "S5 user secret",
+      provider: "local_encrypted",
+      status: "active",
+      managedMode: "paperclip_managed",
+    });
+    await adminDb.insert(userCompanyPreferences).values({
+      companyId,
+      userId: "board-user-s5",
+      primaryAgentId: agentId,
+      primaryAgentInitialized: true,
+    });
+    await adminDb.insert(agentApiKeys).values({
+      companyId,
+      agentId,
+      name: "s5-key",
+      keyHash: `hash-${randomUUID()}`,
+    });
+
+    const lifecycle = createAgentLifecycle(runtimeDb);
+    const updated = await lifecycle.updateConfiguration(agentId, {
+      budgetMonthlyCents: 2500,
+      adapterConfig: {
+        env: {
+          S5_COMPANY_REF: { type: "secret_ref", secretId },
+          S5_USER_REF: { type: "user_secret_ref", key: `S5_USER_${definitionId}` },
+        },
+      },
+    }, { createdByUserId: "board-user-s5", recordRevision: true });
+    expect(updated?.budgetMonthlyCents).toBe(2500);
+    const [agentRow] = await adminDb.select().from(agents).where(eq(agents.id, agentId));
+    expect(agentRow.budgetMonthlyCents).toBe(2500);
+    const policies = await adminDb.execute<{ amount: number }>(sql`
+      select amount from public.budget_policies
+      where company_id = ${companyId}::uuid and scope_type = 'agent' and scope_id = ${agentId}::uuid
+    `);
+    expect(policies).toHaveLength(1);
+    expect(Number(policies[0]!.amount)).toBe(2500);
+    const bindings = await adminDb.select().from(companySecretBindings)
+      .where(and(eq(companySecretBindings.companyId, companyId), eq(companySecretBindings.targetId, agentId)));
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]!.secretId).toBe(secretId);
+    const declarations = await adminDb.select().from(userSecretDeclarations)
+      .where(and(eq(userSecretDeclarations.companyId, companyId), eq(userSecretDeclarations.targetId, agentId)));
+    expect(declarations).toHaveLength(1);
+    expect(declarations[0]!.userSecretDefinitionId).toBe(definitionId);
+
+    await lifecycle.updateConfiguration(agentId, {
+      adapterType: "hermes_gateway",
+      adapterConfig: { apiKey: "s5-test-plaintext-value" },
+    });
+    const managed = await adminDb.execute<{ id: string }>(sql`
+      select id from public.company_secrets
+      where company_id = ${companyId}::uuid and name like 'hermes_gateway.apikey.%'
+    `);
+    expect(managed).toHaveLength(1);
+    const versions = await adminDb.execute<{ version: number; status: string }>(sql`
+      select version, status from public.company_secret_versions
+      where secret_id = ${managed[0]!.id}::uuid
+    `);
+    expect(versions).toHaveLength(1);
+    expect(versions[0]).toMatchObject({ version: 1, status: "current" });
+    const [managedAgent] = await adminDb.select().from(agents).where(eq(agents.id, agentId));
+    expect((managedAgent?.adapterConfig as Record<string, unknown>).apiKey).toMatchObject({
+      type: "secret_ref", secretId: managed[0]!.id,
+    });
+
+    await lifecycle.updateAndTransition(agentId, "terminate", { name: "Terminated via S5" });
+    const [terminated] = await adminDb.select().from(agents).where(eq(agents.id, agentId));
+    expect(terminated?.lifecycleState).toBe("terminating");
+    expect(terminated?.name).toBe("Terminated via S5");
+    const [pref] = await adminDb.select().from(userCompanyPreferences)
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, "board-user-s5")));
+    expect(pref?.primaryAgentId).toBeNull();
+    const keys = await adminDb.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId));
+    expect(keys[0]?.revokedAt).not.toBeNull();
+    const lifecycleEvents = await adminDb.execute<{ action: string }>(sql`
+      select action from public.resource_lifecycle_events
+      where company_id = ${companyId}::uuid and resource_id = ${agentId}::uuid and resource_type = 'agent'
+    `);
+    expect(lifecycleEvents.map((row) => row.action)).toContain("terminate");
+
+    const pausedAgentId = randomUUID();
+    await adminDb.insert(agents).values({
+      id: pausedAgentId,
+      companyId,
+      name: "Paused S5 agent",
+      adapterType: "opencode_local",
+      status: "paused",
+      lifecycleState: "paused",
+      lifecycleVersion: 2,
+    });
+    await lifecycle.updateAndTransition(pausedAgentId, "resume", { name: "Resumed via S5" });
+    const [resumed] = await adminDb.select().from(agents).where(eq(agents.id, pausedAgentId));
+    expect(resumed?.lifecycleState).toBe("resuming");
+
+    const terminatedAgentId = randomUUID();
+    await adminDb.insert(agents).values({
+      id: terminatedAgentId,
+      companyId,
+      name: "Already terminated",
+      adapterType: "opencode_local",
+      status: "terminated",
+      lifecycleState: "terminated",
+      lifecycleVersion: 4,
+    });
+    await adminDb.insert(userCompanyPreferences).values({
+      companyId,
+      userId: "board-user-s5-terminated",
+      primaryAgentId: terminatedAgentId,
+      primaryAgentInitialized: true,
+    });
+    await lifecycle.updateConfiguration(terminatedAgentId, { name: "Renamed terminated" });
+    const [renamedTerminated] = await adminDb.select().from(agents).where(eq(agents.id, terminatedAgentId));
+    expect(renamedTerminated?.name).toBe("Renamed terminated");
+    const [terminatedPref] = await adminDb.select().from(userCompanyPreferences)
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, "board-user-s5-terminated")));
+    expect(terminatedPref?.primaryAgentId).toBeNull();
+  });
+
+  it("denies direct fenced access to secret tables and unscoped agent columns/rows while allowing only constrained operations", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const second = await seedAgent();
+    const otherAgentId = randomUUID();
+    await adminDb.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Other agent same company",
+      adapterType: "opencode_local",
+      status: "idle",
+      lifecycleState: "ready",
+      lifecycleVersion: 1,
+    });
+    const secretId = randomUUID();
+    await adminDb.insert(companySecrets).values({
+      id: secretId,
+      companyId,
+      key: `neg_company_${secretId}`,
+      name: `Neg company ${secretId}`,
+      provider: "local_encrypted",
+      status: "active",
+      scope: "company",
+      managedMode: "paperclip_managed",
+    });
+    const otherSecretId = randomUUID();
+    await adminDb.insert(companySecrets).values({
+      id: otherSecretId,
+      companyId: second.companyId,
+      key: `neg_other_${otherSecretId}`,
+      name: `Neg other ${otherSecretId}`,
+      provider: "local_encrypted",
+      status: "active",
+      scope: "company",
+      managedMode: "paperclip_managed",
+    });
+    await adminDb.insert(agentApiKeys).values({
+      companyId,
+      agentId,
+      name: "neg-key",
+      keyHash: `hash-${randomUUID()}`,
+    });
+
+    const privileges = await adminDb.execute<Record<string, boolean>>(sql`
+      select
+        has_table_privilege('paperclip_fenced', 'public.company_secrets', 'SELECT') as cs_select,
+        has_table_privilege('paperclip_fenced', 'public.company_secrets', 'INSERT') as cs_insert,
+        has_table_privilege('paperclip_fenced', 'public.company_secrets', 'UPDATE') as cs_update,
+        has_table_privilege('paperclip_fenced', 'public.company_secrets', 'DELETE') as cs_delete,
+        has_table_privilege('paperclip_fenced', 'public.company_secret_versions', 'SELECT') as csv_select,
+        has_table_privilege('paperclip_fenced', 'public.company_secret_bindings', 'SELECT') as csb_select,
+        has_table_privilege('paperclip_fenced', 'public.company_secret_bindings', 'INSERT') as csb_insert,
+        has_table_privilege('paperclip_fenced', 'public.user_secret_definitions', 'SELECT') as usd_select,
+        has_table_privilege('paperclip_fenced', 'public.user_secret_declarations', 'INSERT') as usdcl_insert,
+        has_table_privilege('paperclip_fenced', 'public.secret_access_events', 'INSERT') as sae_insert,
+        has_table_privilege('paperclip_fenced', 'public.agent_api_keys', 'SELECT') as aak_select,
+        has_table_privilege('paperclip_fenced', 'public.agent_api_keys', 'UPDATE') as aak_update
+    `);
+    expect(Object.values(privileges[0]!).every((value) => value === false)).toBe(true);
+
+    await expect(fencedDb.execute(sql`select * from public.company_secret_versions limit 1`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(fencedDb.execute(sql`select * from public.company_secrets limit 1`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(fencedDb.execute(sql`
+      insert into public.company_secret_bindings (company_id, secret_id, target_type, target_id, config_path)
+      values (${companyId}::uuid, ${secretId}::uuid, 'agent', ${agentId}::text, 'env.EVIL')
+    `)).rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(fencedDb.execute(sql`
+      insert into public.user_secret_declarations (
+        company_id, user_secret_definition_id, target_type, target_id, config_path, env_key
+      ) values (${companyId}::uuid, ${randomUUID()}::uuid, 'agent', ${agentId}::text, 'env.EVIL', 'EVIL')
+    `)).rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(fencedDb.execute(sql`
+      insert into public.secret_access_events (
+        company_id, secret_id, version, provider, actor_type, consumer_type, consumer_id, outcome
+      ) values (${companyId}::uuid, ${secretId}::uuid, 1, 'local_encrypted', 'system', 'agent', ${agentId}::text, 'success')
+    `)).rejects.toMatchObject({ cause: { code: "42501" } });
+
+    await expect(fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      await tx.update(agents).set({ spentMonthlyCents: 9 }).where(eq(agents.id, agentId));
+    })).rejects.toMatchObject({ cause: { code: "42501" } });
+
+    await expect(fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      await tx.update(agents).set({ name: "Cross-agent update" }).where(eq(agents.id, otherAgentId));
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+
+    await expect(fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.fenced_replace_agent_secret_bindings(
+          ${companyId}::uuid,
+          ${otherAgentId}::uuid,
+          true,
+          '[]'::jsonb,
+          ${JSON.stringify([{ secret_id: secretId, config_path: "env.EVIL" }])}::jsonb
+        )
+      `);
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+
+    const probes = await fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      const crossTenant = await tx.execute<{ metadata: unknown }>(sql`
+        select paperclip_fence.fenced_company_secret_metadata(
+          ${companyId}::uuid, ${agentId}::uuid, ${otherSecretId}::uuid
+        ) as metadata
+      `);
+      return crossTenant[0]?.metadata ?? null;
+    });
+    expect(probes).toBeNull();
+    await expect(fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.fenced_company_secret_metadata(
+          ${second.companyId}::uuid, ${agentId}::uuid, ${otherSecretId}::uuid
+        )
+      `);
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+  });
+
+  it("purges an agent atomically on the fenced role with protected rows, rollback on failure and conflict refusals", async () => {
+    const lifecycle = createAgentLifecycle(runtimeDb);
+    const { companyId, agentId } = await seedAgent({ epoch: 1 });
+    await adminDb.update(agents).set({ status: "terminated", lifecycleState: "terminated" }).where(eq(agents.id, agentId));
+    const issueId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: issueId, companyId, title: "Purge fenced task", identifier: `PF-${issueId.slice(0, 4)}`, assigneeAgentId: agentId,
+    });
+    const runId = randomUUID();
+    await adminDb.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded" });
+    await adminDb.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "completed" });
+    await adminDb.insert(agentTaskSessions).values({
+      companyId, agentId, adapterType: "opencode_local", taskKey: issueId, sessionDisplayId: "ses_purge_fenced",
+    });
+    await adminDb.insert(agentRuntimeState).values({
+      companyId, agentId, adapterType: "opencode_local", sessionId: "runtime_purge_fenced",
+    });
+    await adminDb.insert(heartbeatRunEvents).values({
+      companyId, runId, agentId, seq: 1, eventType: "lifecycle", message: "purge",
+    });
+    await adminDb.insert(agentApiKeys).values({
+      companyId, agentId, name: "purge-key", keyHash: `hash-${randomUUID()}`,
+    });
+
+    // Draining cutover refusal: protected rows survive.
+    await adminDb.insert(agentSessionFenceCutovers).values({
+      companyId, agentId, state: "draining",
+    });
+    await expect(lifecycle.purgeAgent(agentId)).rejects.toMatchObject({
+      status: 409, details: { code: "agent_session_reset_in_progress" },
+    });
+    expect(await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId))).toHaveLength(1);
+    await adminDb.delete(agentSessionFenceCutovers).where(and(
+      eq(agentSessionFenceCutovers.companyId, companyId), eq(agentSessionFenceCutovers.agentId, agentId),
+    ));
+
+    // Retained case handoff refusal: protected rows survive.
+    const caseId = randomUUID();
+    const handoffId = randomUUID();
+    await adminDb.execute(sql`
+      insert into public.cases (
+        id, company_id, case_number, identifier, case_type, title
+      ) values (
+        ${caseId}::uuid, ${companyId}::uuid, 1, ${`CASE-${caseId.slice(0, 6)}`}, 's6_test', 'Retained handoff case'
+      )
+    `);
+    await adminDb.execute(sql`
+      insert into public.case_handoffs (
+        id, company_id, case_id, issue_id, version, from_agent_id,
+        destination_kind, to_agent_id, phase, instructions, actor_type, actor_id,
+        wakeup_request_id, idempotency_key, input_fingerprint, state
+      ) values (
+        ${handoffId}::uuid, ${companyId}::uuid, ${caseId}::uuid, ${issueId}::uuid,
+        1, ${agentId}::uuid, 'done', NULL, 'awaiting_completion', 'retained handoff',
+        'system', 'test', ${randomUUID()}::uuid, ${`handoff-${handoffId}`}, 'fingerprint', 'awaiting_completion'
+      )
+    `);
+    await expect(lifecycle.purgeAgent(agentId)).rejects.toMatchObject({
+      status: 409, details: { code: "agent_case_history_retained" },
+    });
+    expect(await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
+    await adminDb.execute(sql`delete from public.case_handoffs where id = ${handoffId}::uuid`);
+    await adminDb.execute(sql`delete from public.cases where id = ${caseId}::uuid`);
+
+    // Retained decision accounting hold refusal: protected rows survive.
+    const reservationId = randomUUID();
+    await adminDb.execute(sql`
+      insert into public.budget_reservations (
+        id, company_id, agent_id, decision_invocation_id, amount_cents, state
+      ) values (
+        ${reservationId}::uuid, ${companyId}::uuid, ${agentId}::uuid, ${randomUUID()}::uuid, 10, 'held'
+      )
+    `);
+    await expect(lifecycle.purgeAgent(agentId)).rejects.toMatchObject({
+      status: 409, details: { code: "agent_decision_accounting_pending" },
+    });
+    expect(await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
+    await adminDb.execute(sql`delete from public.budget_reservations where id = ${reservationId}::uuid`);
+
+    // Failure after successful protected deletes rolls the whole purge back.
+    await adminDb.execute(sql`
+      create function public._fail_fenced_agent_delete() returns trigger language plpgsql as $$
+      begin
+        raise exception 'injected purge failure' using errcode = 'P0001';
+      end $$;
+      create trigger _fail_fenced_agent_delete before delete on public.agents
+      for each row execute function public._fail_fenced_agent_delete();
+    `);
+    try {
+      await expect(lifecycle.purgeAgent(agentId)).rejects.toThrow(/injected purge failure|Failed query/);
+    } finally {
+      await adminDb.execute(sql`
+        drop trigger _fail_fenced_agent_delete on public.agents;
+        drop function public._fail_fenced_agent_delete();
+      `);
+    }
+    expect(await adminDb.select().from(agents).where(eq(agents.id, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(1);
+    expect(await adminDb.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId))).toHaveLength(1);
+
+    // Successful atomic purge removes agent and all protected/ordinary rows.
+    await lifecycle.purgeAgent(agentId);
+    expect(await adminDb.select().from(agents).where(eq(agents.id, agentId))).toHaveLength(0);
+    expect(await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+    expect(await adminDb.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, agentId))).toHaveLength(0);
+    expect(await adminDb.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId))).toHaveLength(0);
+    expect(await adminDb.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, agentId))).toHaveLength(0);
+    expect(await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
+    expect(await adminDb.select().from(agentApiKeys).where(eq(agentApiKeys.agentId, agentId))).toHaveLength(0);
+  });
+
+  it("keeps the legacy superuser rollback path working with real agent state and still fails closed for non-superuser fallback", async () => {
+    const { companyId, agentId } = await seedAgent({ epoch: 2 });
+    await adminDb.update(agents).set({ lifecycleVersion: 7 }).where(eq(agents.id, agentId));
+    const issueId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Legacy rollback task",
+      identifier: `L-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      responsibleUserId: "board-user",
+      statusVersion: 1,
+    });
+
+    const sharedPool = getSharedFencedParticipantPool();
+    configureSharedFencedParticipantPool(null);
+    try {
+      await expect(fencedTransaction(runtimeDb, { companyId, agentId }, async () => "never"))
+        .rejects.toMatchObject({ code: "fenced_pool_unconfigured" });
+
+      const legacyDb = adminDb;
+      const state = createHeartbeatRunState(legacyDb);
+      const deps = createHeartbeatQueueTestDependencies(legacyDb);
+      deps.getAgent.mockImplementation(async (id) => state.getAgent(id));
+      deps.instanceSettings.getExperimental.mockResolvedValue({ enableCases: false, enableAgentChat: false } as never);
+      deps.canStartNewExternalBotWork.mockResolvedValue(true);
+      const queue = createHeartbeatQueue(legacyDb, deps);
+      const run = await queue.enqueueWakeup(agentId, {
+        source: "assignment",
+        triggerDetail: "system",
+        reason: "issue_assigned",
+        payload: { issueId },
+        requestedByActorType: "user",
+        requestedByActorId: "board",
+      });
+      expect(run?.status).toBe("queued");
+      expect(Number(run?.sessionResetEpoch)).toBe(2);
+    } finally {
+      configureSharedFencedParticipantPool(sharedPool);
+    }
+  });
+
+  it("re-checks the locked agent state after a concurrent writer races the fence acquisition", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const issueId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Race task",
+      identifier: `RC-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      responsibleUserId: "board-user",
+      statusVersion: 1,
+    });
+    const state = createHeartbeatRunState(runtimeDb);
+    const deps = createHeartbeatQueueTestDependencies(runtimeDb);
+    deps.getAgent.mockImplementation(async (id) => state.getAgent(id));
+    deps.instanceSettings.getExperimental.mockResolvedValue({ enableCases: false, enableAgentChat: false } as never);
+    deps.canStartNewExternalBotWork.mockResolvedValue(true);
+    const queue = createHeartbeatQueue(runtimeDb, deps);
+
+    let releaseAdmin!: () => void;
+    const holdAdmin = new Promise<void>((resolve) => { releaseAdmin = resolve; });
+    const adminReady = new Promise<void>((resolve) => {
+      void adminDb.transaction(async (tx) => {
+        const updated = await tx.update(agents).set({
+          status: "terminated",
+          lifecycleState: "terminated",
+          lifecycleVersion: 2,
+          updatedAt: new Date(),
+        }).where(eq(agents.id, agentId)).returning({ id: agents.id });
+        expect(updated).toHaveLength(1);
+        resolve();
+        await holdAdmin;
+      });
+    });
+    await adminReady;
+    const pending = queue.enqueueWakeup(agentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId },
+      requestedByActorType: "user",
+      requestedByActorId: "board",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    releaseAdmin();
+    await expect(pending).rejects.toMatchObject({
+      status: 409,
+      details: { reason: "agent_state_changed" },
+    });
+    expect(await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+    expect(await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
   });
 });

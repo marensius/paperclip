@@ -1,4 +1,5 @@
 import { fencedTransaction } from "./fenced-participant-pool.js";
+import { activeFencedTransactionFor, fencedDeleteAgentApiKeys, fencedDetachAgentReports } from "./fenced-config-db.js";
 import { and, eq, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, activityLog,
   budgetReservations, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
@@ -33,7 +34,12 @@ export async function assertAgentPurgePreflight(tx: Db, companyId: string, id: s
 export async function deleteAgentDependencies(tx: Db, companyId: string, id: string) {
   await assertAgentPurgePreflight(tx, companyId, id);
   await issueThreadInteractionService(tx).cancelPendingForDeletedAddressee(companyId, id);
-  await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id));
+  const activeFence = activeFencedTransactionFor(tx);
+  if (activeFence) {
+    await fencedDetachAgentReports(tx, companyId, id);
+  } else {
+    await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id));
+  }
   await tx
     .update(issues)
     .set({ assigneeAgentId: null, createdByAgentId: null })
@@ -47,7 +53,11 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   );
   await tx.delete(issueExecutionDecisions).where(eq(issueExecutionDecisions.actorAgentId, id));
   await tx.delete(issueComments).where(eq(issueComments.authorAgentId, id));
-  await tx.delete(agentApiKeys).where(eq(agentApiKeys.agentId, id));
+  if (activeFence) {
+    await fencedDeleteAgentApiKeys(tx, companyId, id);
+  } else {
+    await tx.delete(agentApiKeys).where(eq(agentApiKeys.agentId, id));
+  }
   await tx.delete(principalPermissionGrants).where(and(
     eq(principalPermissionGrants.companyId, companyId),
     eq(principalPermissionGrants.principalType, "agent"),

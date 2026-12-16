@@ -103,18 +103,17 @@ BEGIN
   END LOOP;
 END $$;--> statement-breakpoint
 
--- S5 atomic agent-configuration transaction syncs secret binding metadata and
--- encrypted secret versions through the same fenced transaction. These are the
--- config-path metadata/ciphertext tables only; credential-hash/token/private
--- key tables stay denied above.
-GRANT SELECT, INSERT, UPDATE, DELETE ON
-  public.company_secrets,
-  public.company_secret_versions,
-  public.company_secret_bindings,
-  public.user_secret_definitions,
-  public.user_secret_declarations,
-  public.secret_access_events
-TO paperclip_fenced;--> statement-breakpoint
+-- Budget exposure joins browser sessions by company/agent/issue identity only;
+-- grant those columns without exposing session tokens or provider credentials.
+GRANT SELECT (id, company_id, issue_id, agent_id) ON public.browser_use_sessions TO paperclip_fenced;--> statement-breakpoint
+
+-- S5 configuration bookkeeping tables. Secret metadata/configuration writes
+-- are performed only through the capability-validated SECURITY DEFINER
+-- functions below; paperclip_fenced keeps no direct table DML or SELECT on
+-- company_secret_* / user_secret_* / secret_access_events.
+GRANT INSERT, UPDATE ON public.budget_policies, public.budget_incidents TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT ON public.activity_log, public.agent_config_revisions TO paperclip_fenced;--> statement-breakpoint
+GRANT USAGE, SELECT ON SEQUENCE public.resource_lifecycle_events_id_seq TO paperclip_fenced;--> statement-breakpoint
 
 -- Inventory bookkeeping tables written inside a fenced participant transaction.
 GRANT INSERT ON public.heartbeat_run_events TO paperclip_fenced;--> statement-breakpoint
@@ -135,7 +134,9 @@ GRANT DELETE ON
   public.heartbeat_run_events,
   public.activity_log,
   public.issue_execution_decisions,
-  public.issue_comments
+  public.issue_comments,
+  public.principal_permission_grants,
+  public.agents
 TO paperclip_fenced;--> statement-breakpoint
 
 -- Column-level UPDATE grants for issue claims, retries, conversation resets,
@@ -161,31 +162,607 @@ GRANT UPDATE (
   updated_at
 ) ON public.issues TO paperclip_fenced;--> statement-breakpoint
 
--- Agent bookkeeping and lifecycle configuration updated inside fenced
--- transactions. The 0375 guard columns (session_write_guard,
--- session_reset_epoch) stay outside this list: only the fence/cutover
--- functions may change those.
-DO $$
-DECLARE
-  v_col text;
-BEGIN
-  FOR v_col IN
-    SELECT column_name::text AS column_name
-    FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'agents'
-      AND column_name NOT IN ('session_write_guard', 'session_reset_epoch')
-  LOOP
-    EXECUTE format('GRANT UPDATE (%I) ON public.agents TO paperclip_fenced', v_col);
-  END LOOP;
-END $$;--> statement-breakpoint
-GRANT INSERT ON public.agent_config_revisions TO paperclip_fenced;--> statement-breakpoint
+-- Explicit minimum column allowlist for fenced agent writes. The 0375 guard
+-- columns (session_write_guard, session_reset_epoch) stay outside the list
+-- (session_reset_epoch is granted separately by 0375 for guarded reset), and
+-- identity, company, spending, created timestamps and creation actor stay
+-- unwritable by the fenced role.
+GRANT UPDATE (
+  name,
+  role,
+  title,
+  icon,
+  appearance,
+  reports_to,
+  capabilities,
+  adapter_type,
+  adapter_config,
+  runtime_config,
+  default_environment_id,
+  budget_monthly_cents,
+  status,
+  lifecycle_state,
+  lifecycle_required_plugin_ids,
+  lifecycle_holds,
+  lifecycle_version,
+  lifecycle_error,
+  lifecycle_operation,
+  pause_reason,
+  paused_at,
+  permissions,
+  last_heartbeat_at,
+  metadata,
+  updated_at
+) ON public.agents TO paperclip_fenced;--> statement-breakpoint
 GRANT INSERT ON public.resource_lifecycle_events TO paperclip_fenced;--> statement-breakpoint
-GRANT UPDATE (revoked_at) ON public.agent_api_keys TO paperclip_fenced;--> statement-breakpoint
+
+-- The agent-delete inbox cleanup trigger updates the user inbox policy
+-- allowlists. Keep it SECURITY DEFINER with a fixed search_path so the fenced
+-- role does not receive direct UPDATE privilege on user_inbox_agent_policies.
+ALTER FUNCTION public.remove_deleted_agent_from_inbox_policy_allowlists()
+  SECURITY DEFINER SET search_path = public, pg_catalog;--> statement-breakpoint
+REVOKE ALL ON FUNCTION public.remove_deleted_agent_from_inbox_policy_allowlists() FROM PUBLIC;--> statement-breakpoint
 
 -- Run-dispatch accounting transactions lock the company row before run locks.
 GRANT UPDATE (id) ON public.companies TO paperclip_fenced;
 
 --> statement-breakpoint
+-- Constrained DB operations for the fenced role. Each function validates the
+-- active agent fence capability (company + agent + backend + xact + GUC nonce)
+-- for the target agent, and performs only the scoped operation. The fenced
+-- role receives no direct privilege on secret metadata/ciphertext/audit tables.
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+  public.company_secrets,
+  public.company_secret_versions,
+  public.company_secret_bindings,
+  public.user_secret_definitions,
+  public.user_secret_declarations
+TO paperclip_fence_owner;--> statement-breakpoint
+GRANT SELECT, UPDATE, DELETE ON public.agent_api_keys TO paperclip_fence_owner;--> statement-breakpoint
+GRANT SELECT, INSERT ON public.resource_lifecycle_events TO paperclip_fence_owner;--> statement-breakpoint
+GRANT USAGE, SELECT ON SEQUENCE public.resource_lifecycle_events_id_seq TO paperclip_fence_owner;--> statement-breakpoint
+GRANT SELECT, UPDATE ON public.user_company_preferences TO paperclip_fence_owner;--> statement-breakpoint
+GRANT SELECT ON public.instance_settings, public.tool_connections, public.connection_grants TO paperclip_fence_owner;--> statement-breakpoint
+GRANT UPDATE (reports_to) ON public.agents TO paperclip_fence_owner;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.require_active_agent_fence(
+  p_company_id uuid,
+  p_agent_id uuid
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+BEGIN
+  IF session_user <> 'paperclip_fenced' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF NOT paperclip_fence.capability_is_valid(p_company_id, p_agent_id) THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.agents a
+    WHERE a.id = p_agent_id AND a.company_id = p_company_id
+  ) THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.direct_capability_ok(
+  p_company_id uuid,
+  p_agent_id uuid
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+BEGIN
+  IF session_user <> 'paperclip_fenced' THEN RETURN false; END IF;
+  RETURN paperclip_fence.capability_is_valid(p_company_id, p_agent_id);
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.guard_fenced_agent_write()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+BEGIN
+  IF session_user <> 'paperclip_fenced' OR current_user <> 'paperclip_fenced' THEN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    IF NOT paperclip_fence.direct_capability_ok(OLD.company_id, OLD.id) THEN
+      RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+    END IF;
+    RETURN OLD;
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.company_id IS DISTINCT FROM OLD.company_id THEN
+      RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+    END IF;
+    IF NOT paperclip_fence.direct_capability_ok(OLD.company_id, OLD.id) THEN
+      RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+    END IF;
+  END IF;
+  RETURN NEW;
+END $$;--> statement-breakpoint
+CREATE TRIGGER guard_fenced_agent_write
+BEFORE UPDATE OR DELETE ON public.agents
+FOR EACH ROW EXECUTE FUNCTION paperclip_fence.guard_fenced_agent_write();--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_company_secret_metadata(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_secret_id uuid
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  SELECT jsonb_build_object(
+    'id', s.id, 'companyId', s.company_id, 'scope', s.scope, 'status', s.status
+  ) INTO v_result
+  FROM public.company_secrets s
+  WHERE s.id = p_secret_id AND s.company_id = p_company_id
+  LIMIT 1;
+  RETURN v_result;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_user_secret_definition(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_definition_id uuid,
+  p_key text
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  SELECT jsonb_build_object(
+    'id', d.id,
+    'companyId', d.company_id,
+    'key', d.key,
+    'name', d.name,
+    'description', d.description,
+    'status', d.status,
+    'provider', d.provider,
+    'managedMode', d.managed_mode,
+    'providerConfigId', d.provider_config_id,
+    'providerMetadata', d.provider_metadata,
+    'usageGuidance', d.usage_guidance,
+    'createdByAgentId', d.created_by_agent_id,
+    'createdByUserId', d.created_by_user_id,
+    'updatedByAgentId', d.updated_by_agent_id,
+    'updatedByUserId', d.updated_by_user_id,
+    'deletedAt', d.deleted_at,
+    'createdAt', d.created_at,
+    'updatedAt', d.updated_at
+  ) INTO v_result
+  FROM public.user_secret_definitions d
+  WHERE d.company_id = p_company_id
+    AND (
+      (p_definition_id IS NOT NULL AND d.id = p_definition_id)
+      OR (p_definition_id IS NULL AND d.key = p_key AND d.status <> 'deleted')
+    )
+  ORDER BY d.created_at
+  LIMIT 1;
+  RETURN v_result;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_ensure_claude_oauth_definition(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_created_by_agent_id uuid,
+  p_created_by_user_id text
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  SELECT paperclip_fence.fenced_user_secret_definition(
+    p_company_id, p_agent_id, NULL, 'CLAUDE_CODE_OAUTH_TOKEN'
+  ) INTO v_result;
+  IF v_result IS NOT NULL THEN RETURN v_result; END IF;
+  INSERT INTO public.user_secret_definitions (
+    company_id, key, name, description, status, provider, provider_config_id,
+    managed_mode, provider_metadata, usage_guidance,
+    created_by_agent_id, created_by_user_id, updated_by_agent_id, updated_by_user_id
+  ) VALUES (
+    p_company_id, 'CLAUDE_CODE_OAUTH_TOKEN', 'Claude Code OAuth token', NULL,
+    'active', 'local_encrypted', NULL, 'paperclip_managed', NULL, NULL,
+    p_created_by_agent_id, p_created_by_user_id, p_created_by_agent_id, p_created_by_user_id
+  ) ON CONFLICT DO NOTHING;
+  SELECT paperclip_fence.fenced_user_secret_definition(
+    p_company_id, p_agent_id, NULL, 'CLAUDE_CODE_OAUTH_TOKEN'
+  ) INTO v_result;
+  RETURN v_result;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_claude_oauth_user_secret_status(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_owner_user_id text
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  SELECT jsonb_build_object('secretId', s.id, 'latestVersion', s.latest_version)
+  INTO v_result
+  FROM public.user_secret_definitions d
+  JOIN public.company_secrets s
+    ON s.company_id = d.company_id
+   AND s.user_secret_definition_id = d.id
+   AND s.scope = 'user'
+   AND s.owner_user_id = p_owner_user_id
+   AND s.status <> 'deleted'
+  WHERE d.company_id = p_company_id
+    AND d.key = 'CLAUDE_CODE_OAUTH_TOKEN'
+    AND d.status <> 'deleted'
+    AND d.name = 'Claude Code OAuth token'
+    AND d.provider = 'local_encrypted'
+    AND d.managed_mode = 'paperclip_managed'
+    AND d.status = 'active'
+  LIMIT 1;
+  RETURN v_result;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_create_managed_local_secret(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_name text,
+  p_key text,
+  p_material jsonb,
+  p_value_sha256 text,
+  p_fingerprint_sha256 text,
+  p_description text,
+  p_created_by_agent_id uuid,
+  p_created_by_user_id text
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_secret_id uuid;
+  v_row public.company_secrets%ROWTYPE;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  IF EXISTS (
+    SELECT 1 FROM public.company_secrets s
+    WHERE s.company_id = p_company_id AND s.scope = 'company' AND s.name = p_name AND s.status <> 'deleted'
+  ) THEN
+    RAISE EXCEPTION 'secret_name_exists' USING ERRCODE = '23505';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.company_secrets s
+    WHERE s.company_id = p_company_id AND s.scope = 'company' AND s.key = p_key AND s.status <> 'deleted'
+  ) THEN
+    RAISE EXCEPTION 'secret_key_exists' USING ERRCODE = '23505';
+  END IF;
+  INSERT INTO public.company_secrets (
+    company_id, scope, key, name, provider, provider_config_id, status,
+    managed_mode, external_ref, provider_metadata, latest_version, description,
+    created_by_agent_id, created_by_user_id
+  ) VALUES (
+    p_company_id, 'company', p_key, p_name, 'local_encrypted', NULL, 'archived',
+    'paperclip_managed', NULL, NULL, 0, p_description,
+    p_created_by_agent_id, p_created_by_user_id
+  ) RETURNING id INTO v_secret_id;
+  INSERT INTO public.company_secret_versions (
+    secret_id, version, material, value_sha256, fingerprint_sha256,
+    provider_version_ref, status, created_by_agent_id, created_by_user_id
+  ) VALUES (
+    v_secret_id, 1, p_material, p_value_sha256, p_fingerprint_sha256,
+    NULL, 'current', p_created_by_agent_id, p_created_by_user_id
+  );
+  UPDATE public.company_secrets
+  SET status = 'active', latest_version = 1, last_rotated_at = now(), updated_at = now()
+  WHERE id = v_secret_id
+  RETURNING * INTO v_row;
+  RETURN jsonb_build_object(
+    'id', v_row.id, 'companyId', v_row.company_id, 'scope', v_row.scope,
+    'key', v_row.key, 'name', v_row.name, 'provider', v_row.provider,
+    'status', v_row.status, 'managedMode', v_row.managed_mode,
+    'latestVersion', v_row.latest_version, 'description', v_row.description,
+    'providerMetadata', v_row.provider_metadata
+  );
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_replace_agent_secret_bindings(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_replace_all boolean,
+  p_path_prefixes jsonb,
+  p_bindings jsonb
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_bindings jsonb := COALESCE(p_bindings, '[]'::jsonb);
+  v_prefix text;
+  v_count integer;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  IF jsonb_typeof(v_bindings) <> 'array' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM jsonb_to_recordset(v_bindings) AS b(secret_id uuid, config_path text)
+    WHERE b.secret_id IS NULL
+       OR b.config_path IS NULL OR b.config_path = ''
+       OR NOT EXISTS (
+         SELECT 1 FROM public.company_secrets s
+         WHERE s.id = b.secret_id
+           AND s.company_id = p_company_id
+           AND s.scope = 'company'
+           AND s.status <> 'deleted'
+       )
+  ) THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF COALESCE(p_replace_all, false) THEN
+    DELETE FROM public.company_secret_bindings
+    WHERE company_id = p_company_id AND target_type = 'agent' AND target_id = p_agent_id::text;
+  ELSIF p_path_prefixes IS NOT NULL AND jsonb_typeof(p_path_prefixes) = 'array' AND jsonb_array_length(p_path_prefixes) > 0 THEN
+    FOR v_prefix IN SELECT jsonb_array_elements_text(p_path_prefixes) LOOP
+      DELETE FROM public.company_secret_bindings
+      WHERE company_id = p_company_id AND target_type = 'agent' AND target_id = p_agent_id::text
+        AND (config_path = v_prefix OR config_path LIKE v_prefix || '.%');
+    END LOOP;
+  ELSE
+    DELETE FROM public.company_secret_bindings
+    WHERE company_id = p_company_id AND target_type = 'agent' AND target_id = p_agent_id::text;
+  END IF;
+  INSERT INTO public.company_secret_bindings (
+    company_id, secret_id, target_type, target_id, config_path,
+    version_selector, required, label, projection_class, projection_allowlist_key
+  )
+  SELECT
+    p_company_id, b.secret_id, 'agent', p_agent_id::text, b.config_path,
+    COALESCE(b.version_selector, 'latest'), COALESCE(b.required, true),
+    b.label, COALESCE(b.projection_class, 'unclassified'), b.projection_allowlist_key
+  FROM jsonb_to_recordset(v_bindings) AS b(
+    secret_id uuid, config_path text, version_selector text, required boolean,
+    label text, projection_class text, projection_allowlist_key text
+  );
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_replace_agent_user_secret_declarations(
+  p_company_id uuid,
+  p_agent_id uuid,
+  p_replace_all boolean,
+  p_path_prefix text,
+  p_declarations jsonb
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_declarations jsonb := COALESCE(p_declarations, '[]'::jsonb);
+  v_count integer;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  IF jsonb_typeof(v_declarations) <> 'array' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM jsonb_to_recordset(v_declarations) AS d(user_secret_definition_id uuid, config_path text)
+    WHERE d.user_secret_definition_id IS NULL
+       OR d.config_path IS NULL OR d.config_path = ''
+       OR NOT EXISTS (
+         SELECT 1 FROM public.user_secret_definitions def
+         WHERE def.id = d.user_secret_definition_id
+           AND def.company_id = p_company_id
+           AND def.status <> 'deleted'
+       )
+  ) THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  IF COALESCE(p_replace_all, false) THEN
+    DELETE FROM public.user_secret_declarations
+    WHERE company_id = p_company_id AND target_type = 'agent' AND target_id = p_agent_id::text;
+  ELSIF p_path_prefix IS NOT NULL AND p_path_prefix <> '' THEN
+    DELETE FROM public.user_secret_declarations
+    WHERE company_id = p_company_id AND target_type = 'agent' AND target_id = p_agent_id::text
+      AND config_path LIKE p_path_prefix || '.%';
+  END IF;
+  INSERT INTO public.user_secret_declarations (
+    company_id, user_secret_definition_id, target_type, target_id,
+    config_path, env_key, version_selector, required, allow_missing_override, label
+  )
+  SELECT
+    p_company_id, d.user_secret_definition_id, 'agent', p_agent_id::text,
+    d.config_path, d.env_key, COALESCE(d.version_selector, 'latest'),
+    COALESCE(d.required, true), COALESCE(d.allow_missing_override, false), d.label
+  FROM jsonb_to_recordset(v_declarations) AS d(
+    user_secret_definition_id uuid, config_path text, env_key text,
+    version_selector text, required boolean, allow_missing_override boolean, label text
+  );
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_instance_censor_username_flag()
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_enabled boolean := false;
+BEGIN
+  IF session_user <> 'paperclip_fenced' THEN
+    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
+  END IF;
+  SELECT COALESCE((s.general->>'censorUsernameInLogs')::boolean, false)
+  INTO v_enabled
+  FROM public.instance_settings s
+  WHERE s.singleton_key = 'default'
+  LIMIT 1;
+  RETURN COALESCE(v_enabled, false);
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_clear_primary_agent(
+  p_company_id uuid,
+  p_agent_id uuid
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_user_ids jsonb;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  WITH updated AS (
+    UPDATE public.user_company_preferences
+    SET primary_agent_id = NULL, updated_at = now()
+    WHERE company_id = p_company_id AND primary_agent_id = p_agent_id
+    RETURNING user_id
+  )
+  SELECT COALESCE(jsonb_agg(user_id ORDER BY user_id), '[]'::jsonb) INTO v_user_ids FROM updated;
+  RETURN v_user_ids;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_revoke_agent_api_keys(
+  p_company_id uuid,
+  p_agent_id uuid
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_count integer;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  UPDATE public.agent_api_keys
+  SET revoked_at = now()
+  WHERE company_id = p_company_id AND agent_id = p_agent_id AND revoked_at IS NULL;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_delete_agent_api_keys(
+  p_company_id uuid,
+  p_agent_id uuid
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_count integer;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  DELETE FROM public.agent_api_keys
+  WHERE company_id = p_company_id AND agent_id = p_agent_id;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END $$;--> statement-breakpoint
+
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_detach_agent_reports(
+  p_company_id uuid,
+  p_agent_id uuid
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = paperclip_fence, pg_catalog
+AS $$
+DECLARE
+  v_count integer;
+BEGIN
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
+  UPDATE public.agents
+  SET reports_to = NULL
+  WHERE company_id = p_company_id AND reports_to = p_agent_id;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END $$;--> statement-breakpoint
+
+ALTER FUNCTION paperclip_fence.require_active_agent_fence(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.direct_capability_ok(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.guard_fenced_agent_write() OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_company_secret_metadata(uuid, uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_user_secret_definition(uuid, uuid, uuid, text) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_ensure_claude_oauth_definition(uuid, uuid, uuid, text) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_claude_oauth_user_secret_status(uuid, uuid, text) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_create_managed_local_secret(uuid, uuid, text, text, jsonb, text, text, text, uuid, text) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_replace_agent_secret_bindings(uuid, uuid, boolean, jsonb, jsonb) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid, uuid, boolean, text, jsonb) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_instance_censor_username_flag() OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_clear_primary_agent(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_revoke_agent_api_keys(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_delete_agent_api_keys(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_detach_agent_reports(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
+
+DO $$
+DECLARE
+  v_fn text;
+BEGIN
+  FOREACH v_fn IN ARRAY ARRAY[
+    'paperclip_fence.require_active_agent_fence(uuid,uuid)',
+    'paperclip_fence.direct_capability_ok(uuid,uuid)',
+    'paperclip_fence.guard_fenced_agent_write()',
+    'paperclip_fence.fenced_company_secret_metadata(uuid,uuid,uuid)',
+    'paperclip_fence.fenced_user_secret_definition(uuid,uuid,uuid,text)',
+    'paperclip_fence.fenced_ensure_claude_oauth_definition(uuid,uuid,uuid,text)',
+    'paperclip_fence.fenced_claude_oauth_user_secret_status(uuid,uuid,text)',
+    'paperclip_fence.fenced_create_managed_local_secret(uuid,uuid,text,text,jsonb,text,text,text,uuid,text)',
+    'paperclip_fence.fenced_replace_agent_secret_bindings(uuid,uuid,boolean,jsonb,jsonb)',
+    'paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid,uuid,boolean,text,jsonb)',
+    'paperclip_fence.fenced_instance_censor_username_flag()',
+    'paperclip_fence.fenced_clear_primary_agent(uuid,uuid)',
+    'paperclip_fence.fenced_revoke_agent_api_keys(uuid,uuid)',
+    'paperclip_fence.fenced_delete_agent_api_keys(uuid,uuid)',
+    'paperclip_fence.fenced_detach_agent_reports(uuid,uuid)'
+  ] LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_fn);
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM paperclip_app', v_fn);
+  END LOOP;
+END $$;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.require_active_agent_fence(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.direct_capability_ok(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_company_secret_metadata(uuid, uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_user_secret_definition(uuid, uuid, uuid, text) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_ensure_claude_oauth_definition(uuid, uuid, uuid, text) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_claude_oauth_user_secret_status(uuid, uuid, text) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_create_managed_local_secret(uuid, uuid, text, text, jsonb, text, text, text, uuid, text) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_secret_bindings(uuid, uuid, boolean, jsonb, jsonb) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid, uuid, boolean, text, jsonb) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_instance_censor_username_flag() TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_clear_primary_agent(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_revoke_agent_api_keys(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_delete_agent_api_keys(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_detach_agent_reports(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
+REVOKE EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_secret_bindings(uuid, uuid, boolean, jsonb, jsonb) FROM paperclip_app;--> statement-breakpoint
+REVOKE EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid, uuid, boolean, text, jsonb) FROM paperclip_app;--> statement-breakpoint
+REVOKE EXECUTE ON FUNCTION paperclip_fence.fenced_create_managed_local_secret(uuid, uuid, text, text, jsonb, text, text, text, uuid, text) FROM paperclip_app;--> statement-breakpoint
+
 -- B4: least-privilege runtime grants for the non-superuser paperclip_app role.
 -- Grants are additive/idempotent statements applied by the reviewed migration
 -- pipeline. The runtime needs USAGE (not CREATE/ownership) on public, DML on
