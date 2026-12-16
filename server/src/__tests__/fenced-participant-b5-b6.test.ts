@@ -20,6 +20,7 @@ import {
   heartbeatRuns,
   instanceSettings,
   issueComments,
+  issueQuestionResponseDeliveries,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -75,6 +76,16 @@ import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapte
 import { issueService } from "../services/issues.js";
 import { commitNativeStatusDecision } from "../services/native-runtime/status-decision-committer.js";
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "../services/native-runtime/status-arbiter.js";
+import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { ensureNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
+import { readNativePlanWait } from "../services/native-runtime/native-plan-wait.js";
+import {
+  readNativeBoardResponseWaitOrigin,
+  readNativeBoardResponseWaitSource,
+} from "../services/native-runtime/native-board-response-wait.js";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { buildQuestionResponseDeliveryEnvelope } from "../services/question-response-delivery.js";
+import * as paperclipRunner from "../vendor/paperclip-runner/index.js";
 
 const postgresSupport = await getEmbeddedPostgresTestSupport();
 const describePostgres = postgresSupport.supported ? describe : describe.skip;
@@ -122,6 +133,7 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await adminDb.delete(agentWakeupRequests);
     await adminDb.delete(agentRuntimeState);
     await adminDb.execute(sql`delete from public.connection_intent_deliveries`);
+    await adminDb.delete(issueQuestionResponseDeliveries);
     await adminDb.execute(sql`delete from public.issue_thread_interactions`);
     await adminDb.delete(chatConversations);
     await adminDb.delete(chatEndpoints);
@@ -1742,6 +1754,7 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     });
 
     const otherAgentId = randomUUID();
+    const otherRunId = randomUUID();
     await adminDb.insert(agents).values({
       id: otherAgentId,
       companyId,
@@ -1750,12 +1763,485 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
       status: "idle",
       lifecycleState: "ready",
     });
-    const lineageResults = await fencedTransaction(runtimeDb, { companyId, agentId: otherAgentId }, async (tx) => ({
-      crossAgent: await fencedWorkAssessmentLineage(tx, companyId, otherAgentId, issueId, assessmentId, runId),
-      nullRun: await fencedWorkAssessmentLineage(tx, companyId, otherAgentId, issueId, assessmentId, null),
-      wrongRun: await fencedWorkAssessmentLineage(tx, companyId, otherAgentId, issueId, assessmentId, randomUUID()),
+    await adminDb.insert(heartbeatRuns).values({
+      id: otherRunId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      status: "succeeded",
+      runtimeMode: "native",
+      runtimeModeResolvedAt: new Date(),
+      nativeIssueId: issueId,
+      contextSnapshot: { issueId },
+    });
+    const crossAgentLineage = await fencedTransaction(runtimeDb, { companyId, agentId: otherAgentId }, async (tx) =>
+      fencedWorkAssessmentLineage(tx, companyId, otherAgentId, issueId, assessmentId, runId));
+    expect(crossAgentLineage).toBeNull();
+    const ownerLineage = await fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => ({
+      own: await fencedWorkAssessmentLineage(tx, companyId, agentId, issueId, assessmentId, runId),
+      nullRun: await fencedWorkAssessmentLineage(tx, companyId, agentId, issueId, assessmentId, null),
+      wrongRun: await fencedWorkAssessmentLineage(tx, companyId, agentId, issueId, assessmentId, otherRunId),
     }));
-    expect(lineageResults).toEqual({ crossAgent: null, nullRun: null, wrongRun: null });
+    expect(ownerLineage).toEqual({
+      own: { id: assessmentId, supersedesAssessmentId: priorAssessmentId },
+      nullRun: null,
+      wrongRun: null,
+    });
+  });
+
+  async function seedFencedNativePlanWaitFixture() {
+    const { companyId, agentId } = await seedAgent();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const instance = randomUUID();
+    const interactionId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Fenced plan wait",
+      identifier: `FP-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      statusVersion: 0,
+    });
+    const { row: persistedContract, contract } = await ensureNativeCompletionContract({
+      db: adminDb,
+      companyId,
+      issue: { id: issueId, title: "Fenced plan wait", description: "Plan wait fixture" },
+      actorId: "test",
+    });
+    const contractId = persistedContract.id;
+    const contractSha = persistedContract.canonicalSha256;
+    const model = "gpt-5.6-luna[context=272k,reasoning=medium,fast=false]";
+    const profile = paperclipRunner.resolveQualifiedAcpxProfile("cursor", model);
+    await adminDb.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      status: "succeeded",
+      runtimeMode: "native",
+      runtimeModeResolvedAt: new Date(),
+      nativeIssueId: issueId,
+      nativeSessionId: runId,
+      runnerInstanceId: instance,
+      completionContractId: contractId,
+      completionContractSha256: contractSha,
+      runnerProfileJson: {
+        nativeExecutionInput: {
+          binding: { companyId, issueId, runId, agentId },
+          provider: {
+            kind: "acpx",
+            agent: "cursor",
+            model,
+            mode: "plan",
+            permissionMode: "approve-all",
+            profile,
+          },
+          session: { normalizedSessionId: runId },
+          completionContract: { id: contractId, sha256: contractSha, contract },
+        },
+      },
+      contextSnapshot: { issueId },
+      startedAt: new Date(),
+      finishedAt: new Date(),
+    });
+    const planId = `plan-${"a".repeat(64)}`;
+    const questionSet = {
+      schema: "paperclip.question_set.v1",
+      title: "Native plan",
+      description: "Exact accepted revision",
+      questions: [{
+        id: planId,
+        prompt: "Proceed?",
+        required: true,
+        answerMode: "single_select",
+        options: [
+          { id: "accept", label: "Accept" },
+          { id: "reject", label: "Reject" },
+          { id: "cancel", label: "Cancel" },
+        ],
+      }],
+    };
+    const [interaction] = await adminDb.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId,
+      issueId,
+      sourceRunId: runId,
+      createdByAgentId: agentId,
+      kind: "ask_user_questions",
+      status: "answered",
+      continuationPolicy: "none",
+      idempotencyKey: `paperclip-runner-question:${runId}:request`,
+      resolvedByUserId: "responsible-user",
+      resolvedAt: new Date(Date.now() - 1000),
+      payload: {
+        version: 1,
+        questions: [{
+          id: planId,
+          prompt: "Proceed?",
+          selectionMode: "single",
+          required: true,
+          allowOther: false,
+          options: [
+            { id: "accept", label: "Accept" },
+            { id: "reject", label: "Reject" },
+            { id: "cancel", label: "Cancel" },
+          ],
+        }],
+        runtimeRequestId: "request",
+        questionSet: questionSet as never,
+      },
+      result: { version: 1, answers: [{ questionId: planId, optionIds: ["accept"] }] },
+    }).returning();
+    const answer = buildQuestionResponseDeliveryEnvelope(interaction as never);
+    await adminDb.insert(issueQuestionResponseDeliveries).values({
+      companyId,
+      issueId,
+      interactionId,
+      sourceRunId: runId,
+      targetRunId: runId,
+      correlationId: randomUUID(),
+      status: "delivered",
+      deliveryMode: "steered",
+      acknowledgedAt: new Date(),
+      payloadSha256: nativeSha256(answer),
+    });
+    const port = new PaperclipControlPlanePort(adminDb, {
+      companyId,
+      issueId,
+      runId,
+      agentId,
+      sessionId: runId,
+      completionContractId: contractId,
+      completionContractSha256: contractSha,
+      sourceInstanceId: instance,
+      controlPlaneSourceInstanceId: `control-${runId}`,
+    });
+    const events = [
+      {
+        eventType: "runtime_request.created",
+        payload: {
+          request: {
+            schema: "paperclip.runtime_request.v2",
+            requestKind: "runtime",
+            requestId: "request",
+            type: "input",
+            status: "pending",
+            turnId: "turn",
+            itemId: "native-plan-tool",
+            prompt: "Review plan",
+            origin: { adapter: "acpx-runtime-sidecar", provider: "cursor", method: "cursor/create_plan" },
+            input: questionSet,
+          },
+        },
+      },
+      {
+        eventType: "tool.execution.started",
+        payload: {
+          schema: "paperclip.tool.execution.v1",
+          executionId: "native-plan-tool",
+          transport: "builtin",
+          operation: "execute",
+          status: "running",
+          readOnly: false,
+          namespace: null,
+          name: "Create Plan",
+          target: null,
+          inputUpdated: true,
+          output: null,
+          outputBytes: 0,
+          outputTruncated: false,
+          outputDigest: null,
+          progress: null,
+          exitCode: null,
+          durationMs: null,
+        },
+      },
+      {
+        eventType: "runtime_request.resolved",
+        payload: { requestId: "request", turnId: "turn", action: "submit", response: answer.response },
+      },
+      {
+        eventType: "tool.execution.completed",
+        payload: {
+          schema: "paperclip.tool.execution.v1",
+          executionId: "native-plan-tool",
+          transport: "builtin",
+          operation: "execute",
+          status: "completed",
+          readOnly: false,
+          namespace: null,
+          name: "Create Plan",
+          target: null,
+          inputUpdated: false,
+          output: null,
+          outputBytes: 0,
+          outputTruncated: false,
+          outputDigest: null,
+          progress: null,
+          exitCode: null,
+          durationMs: null,
+        },
+      },
+      {
+        eventType: "turn.completed",
+        payload: { status: "completed", error: null },
+      },
+    ];
+    for (const [index, event] of events.entries()) {
+      await port.appendEvent({
+        schema: "paperclip.prp.event.v1",
+        sourceEventId: `${instance}:${index + 1}`,
+        sourceSeq: index + 1,
+        sourceInstanceId: instance,
+        sourceKind: "runner",
+        runId,
+        normalizedSessionId: runId,
+        turnId: "turn",
+        schemaVersion: 1,
+        priority: 0,
+        emittedAt: new Date().toISOString(),
+        ...event,
+      } as never);
+    }
+    const proof = await readNativePlanWait(adminDb, { companyId, issueId, runId, agentId });
+    expect(proof).not.toBeNull();
+    await port.completeRun({
+      result: proof!.result,
+      turnId: "turn",
+      terminal: {
+        schema: "paperclip.prp.terminal.v1",
+        runTerminalState: "succeeded",
+        turnTerminalState: "completed",
+        reportedWorkDisposition: proof!.result.reportedWorkDisposition,
+      },
+    });
+    const [resultRow] = await adminDb.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId));
+    const assessmentId = randomUUID();
+    await adminDb.insert(workAssessments).values({
+      id: assessmentId,
+      companyId,
+      issueId,
+      runId,
+      contractId,
+      resultId: resultRow!.id,
+      triggerKind: "native_result",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: 0,
+      priorDecisionId: null,
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      assessmentJson: { reason: "fenced plan wait" },
+      inputDigest: "assessment:fenced-plan-wait",
+    });
+    await adminDb.update(nativeRunFinalizations)
+      .set({ phase: "assessing", assessmentId, resultId: resultRow!.id })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    return { companyId, agentId, issueId, runId, assessmentId, proof: proof! };
+  }
+
+  async function seedFencedNativeBoardResponseWaitFixture() {
+    const { companyId, agentId } = await seedAgent();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const wakeupRequestId = randomUUID();
+    const commentId = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const commentAt = new Date(Date.now() - 5_000);
+    const startedAt = new Date(Date.now() - 1_000);
+    await adminDb.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      companyId,
+      agentId,
+      source: "automation",
+      reason: "issue_commented",
+      status: "completed",
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      runId,
+      payload: { issueId, commentId },
+      claimedAt: startedAt,
+      finishedAt: new Date(),
+    });
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Fenced board response wait",
+      identifier: `FB-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      statusVersion: 0,
+    });
+    await adminDb.insert(issueComments).values({
+      id: commentId,
+      companyId,
+      issueId,
+      authorType: "user",
+      authorUserId: "responsible-user",
+      body: "Report status and wait for my next response.",
+      createdAt: commentAt,
+      updatedAt: commentAt,
+    });
+    const { row: persistedContract, contract } = await ensureNativeCompletionContract({
+      db: adminDb,
+      companyId,
+      issue: { id: issueId, title: "Fenced board response wait", description: "Board wait fixture" },
+      actorId: "test",
+    });
+    const contractId = persistedContract.id;
+    const contractSha = persistedContract.canonicalSha256;
+    await adminDb.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      status: "succeeded",
+      runtimeMode: "native",
+      runtimeModeResolvedAt: new Date(),
+      nativeIssueId: issueId,
+      nativeSessionId: runId,
+      wakeupRequestId,
+      completionContractId: contractId,
+      completionContractSha256: contractSha,
+      runnerInstanceId,
+      startedAt,
+      finishedAt: new Date(),
+      contextSnapshot: { issueId, taskId: issueId, source: "native_status_decision" },
+    });
+    const port = new PaperclipControlPlanePort(adminDb, {
+      companyId,
+      issueId,
+      runId,
+      agentId,
+      sessionId: runId,
+      completionContractId: contractId,
+      completionContractSha256: contractSha,
+      sourceInstanceId: runnerInstanceId,
+      controlPlaneSourceInstanceId: `control-${runId}`,
+    });
+    const summary = "Status reported. Waiting for the board's next response.";
+    await port.completeRun({
+      result: {
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "yielded",
+        summary,
+        continuation: {
+          kind: "response_wake",
+          summary: "Waiting for the next Board response.",
+          idempotencyKey: `board-wait-${runId}`,
+        },
+        completionClaim: {
+          contractRevision: String(contract.revision),
+          objectiveSatisfied: false,
+          criteria: [{ criterionId: "objective", status: "unknown", evidenceRefs: [] }],
+          remainingWork: [],
+        },
+        evidence: [],
+        verification: [],
+        attentionRequests: [],
+        artifacts: [],
+      } as never,
+      terminal: {
+        schema: "paperclip.prp.terminal.v1",
+        runTerminalState: "succeeded",
+        turnTerminalState: "completed",
+        reportedWorkDisposition: "yielded",
+      },
+    });
+    const [resultRow] = await adminDb.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId));
+    const assessmentId = randomUUID();
+    await adminDb.insert(workAssessments).values({
+      id: assessmentId,
+      companyId,
+      issueId,
+      runId,
+      contractId,
+      resultId: resultRow!.id,
+      triggerKind: "native_result",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: 0,
+      priorDecisionId: null,
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      assessmentJson: { reason: "fenced board response wait" },
+      inputDigest: "assessment:fenced-board-wait",
+    });
+    await adminDb.update(nativeRunFinalizations)
+      .set({ phase: "assessing", assessmentId, resultId: resultRow!.id })
+      .where(eq(nativeRunFinalizations.runId, runId));
+    const binding = { companyId, issueId, runId, agentId };
+    const source = await readNativeBoardResponseWaitSource(adminDb, binding);
+    const origin = await readNativeBoardResponseWaitOrigin(adminDb, binding);
+    expect(source).not.toBeNull();
+    expect(origin).not.toBeNull();
+    return { companyId, agentId, issueId, runId, assessmentId, source: source!, origin: origin!, summary };
+  }
+
+  it("commits the plan-wait and board-response comment branches under the verified fenced role", async () => {
+    const plan = await seedFencedNativePlanWaitFixture();
+    const planCommitted = await commitNativeStatusDecision({
+      db: runtimeDb,
+      companyId: plan.companyId,
+      issueId: plan.issueId,
+      runId: plan.runId,
+      assessmentId: plan.assessmentId,
+      priorStatus: "in_progress",
+      priorStatusVersion: 0,
+      priorDecisionId: null,
+      decision: {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "in_progress",
+        toStatus: "in_progress",
+        reasonCode: "native_plan_accepted_waiting_for_continuation",
+        unblockDescriptor: null,
+        effects: [],
+      },
+      requirePlanWaitSource: plan.proof.source,
+    });
+    expect(planCommitted.decision).toMatchObject({
+      reasonCode: "native_plan_accepted_waiting_for_continuation",
+      applicationState: "applied",
+      toStatus: "in_progress",
+    });
+    const planComments = await adminDb.select().from(issueComments)
+      .where(and(eq(issueComments.issueId, plan.issueId), eq(issueComments.createdByRunId, plan.runId)));
+    expect(planComments).toHaveLength(1);
+    expect(planComments[0]?.body).toContain("next message");
+
+    const board = await seedFencedNativeBoardResponseWaitFixture();
+    const boardCommitted = await commitNativeStatusDecision({
+      db: runtimeDb,
+      companyId: board.companyId,
+      issueId: board.issueId,
+      runId: board.runId,
+      assessmentId: board.assessmentId,
+      priorStatus: "in_progress",
+      priorStatusVersion: 0,
+      priorDecisionId: null,
+      decision: {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "in_progress",
+        toStatus: "in_progress",
+        reasonCode: "board_response_waiting",
+        unblockDescriptor: null,
+        effects: [],
+      },
+      requireBoardResponseWaitSource: board.source.source,
+      requireBoardResponseWaitOrigin: board.origin,
+    });
+    expect(boardCommitted.decision).toMatchObject({
+      reasonCode: "board_response_waiting",
+      applicationState: "applied",
+      toStatus: "in_progress",
+    });
+    const boardComments = await adminDb.select().from(issueComments)
+      .where(and(eq(issueComments.issueId, board.issueId), eq(issueComments.createdByRunId, board.runId)));
+    expect(boardComments).toHaveLength(1);
+    expect(boardComments[0]?.body).toBe(board.summary);
   });
 
   it("binds chat and connection-intent helpers to the fenced agent's own issue target", async () => {

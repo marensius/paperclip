@@ -309,9 +309,12 @@ GRANT UPDATE (
   conversation_boundary_comment_id,
   conversation_session_generation,
   conversation_state,
+  goal_id,
+  started_at,
   cancelled_at,
   completed_at,
   status_version,
+  last_status_decision_id,
   unblock_descriptor,
   execution_workspace_id,
   execution_workspace_preference,
@@ -1141,8 +1144,59 @@ BEGIN
     END IF;
   END LOOP;
 END $$;--> statement-breakpoint
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO paperclip_app;--> statement-breakpoint
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO paperclip_app;--> statement-breakpoint
+-- Explicit reviewed sequence and function allowlists for paperclip_app.
+-- The runtime role receives no blanket sequence or function grant; PUBLIC
+-- defaults are revoked for public functions so previously restricted helpers
+-- cannot be re-enabled by a schema-wide grant.
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
+DO $$
+DECLARE
+  v_sequence text;
+BEGIN
+  FOREACH v_sequence IN ARRAY ARRAY[
+    'public.chat_telegram_draft_ids',
+    'public.dot_mailbox_items_id_seq',
+    'public.heartbeat_run_events_id_seq',
+    'public.muse_mailbox_items_id_seq',
+    'public.resource_lifecycle_events_id_seq'
+  ] LOOP
+    IF to_regclass(v_sequence) IS NOT NULL THEN
+      EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO paperclip_app', v_sequence);
+    END IF;
+  END LOOP;
+END $$;--> statement-breakpoint
+-- Direct application entry points (also granted by 0375) and helper functions
+-- invoked by table triggers on behalf of the application, fenced, and fence
+-- owner roles. Trigger functions themselves still fire without an EXECUTE
+-- grant; the reopened inbox-policy cleanup trigger function is not granted.
+DO $$
+DECLARE
+  v_fn text;
+BEGIN
+  FOREACH v_fn IN ARRAY ARRAY[
+    'public.finalize_run_status(uuid,uuid,uuid,text,text)',
+    'public.finalize_wakeup_request(uuid,uuid,uuid,text,text)'
+  ] LOOP
+    IF to_regprocedure(v_fn) IS NOT NULL THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO paperclip_app', v_fn);
+    END IF;
+  END LOOP;
+  FOREACH v_fn IN ARRAY ARRAY[
+    'public.paperclip_record_agent_runtime(uuid,uuid)',
+    'public.paperclip_invalidate_company_agent_runtimes(uuid)',
+    'public.paperclip_invalidate_skill_source_runtimes(uuid,uuid[])',
+    'public.paperclip_agent_selects_runtime_skill(jsonb,text,text,text)',
+    'public.paperclip_invalidate_connector_agent(uuid,uuid)',
+    'public.paperclip_invalidate_connector_company(uuid)',
+    'public.paperclip_connector_policy_targets(uuid,jsonb)',
+    'public.paperclip_connector_uses_secret(uuid,uuid)'
+  ] LOOP
+    IF to_regprocedure(v_fn) IS NOT NULL THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO paperclip_app, paperclip_fenced, paperclip_fence_owner', v_fn);
+    END IF;
+  END LOOP;
+END $$;--> statement-breakpoint
 REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
 
 -- Defense in depth: these runtime-owned authentication, secret, integration,

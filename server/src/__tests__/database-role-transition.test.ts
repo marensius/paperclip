@@ -243,6 +243,39 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
 
     await expect(appDb.execute(sql`select * from paperclip_fence.schema_pins limit 1`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
+
+    const functionAndSequence = await ownerDb.execute<{
+      finalize_execute: boolean;
+      trigger_helper_execute: boolean;
+      revoked_cleanup_execute: boolean;
+      non_required_trigger_execute: boolean;
+      allowed_sequence_usage: boolean;
+      allowed_sequence_update: boolean;
+    }>(sql`
+      select
+        has_function_privilege('paperclip_app', 'public.finalize_run_status(uuid,uuid,uuid,text,text)', 'EXECUTE') as finalize_execute,
+        has_function_privilege('paperclip_app', 'public.paperclip_record_agent_runtime(uuid,uuid)', 'EXECUTE') as trigger_helper_execute,
+        has_function_privilege('paperclip_app', 'public.remove_deleted_agent_from_inbox_policy_allowlists()', 'EXECUTE') as revoked_cleanup_execute,
+        has_function_privilege('paperclip_app', 'public.paperclip_bump_issue_status_version()', 'EXECUTE') as non_required_trigger_execute,
+        has_sequence_privilege('paperclip_app', 'public.heartbeat_run_events_id_seq', 'USAGE') as allowed_sequence_usage,
+        has_sequence_privilege('paperclip_app', 'public.heartbeat_run_events_id_seq', 'UPDATE') as allowed_sequence_update
+    `);
+    expect(functionAndSequence[0]).toEqual({
+      finalize_execute: true,
+      trigger_helper_execute: true,
+      revoked_cleanup_execute: false,
+      non_required_trigger_execute: false,
+      allowed_sequence_usage: true,
+      allowed_sequence_update: false,
+    });
+    await expect(appDb.execute(sql`select public.remove_deleted_agent_from_inbox_policy_allowlists()`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`select public.paperclip_bump_issue_status_version()`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`select nextval('public.chat_telegram_draft_ids') as id`))
+      .resolves.toBeDefined();
+    await expect(appDb.execute(sql`select setval('public.heartbeat_run_events_id_seq', 1, false)`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
   });
 
   it("lets the non-superuser runtime perform normal app writes without being able to touch guard columns", async () => {
