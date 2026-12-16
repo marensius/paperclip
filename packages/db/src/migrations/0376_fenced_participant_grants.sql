@@ -1149,7 +1149,29 @@ END $$;--> statement-breakpoint
 -- defaults are revoked for public functions so previously restricted helpers
 -- cannot be re-enabled by a schema-wide grant.
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
+-- Revoke PUBLIC/app EXECUTE from application-owned public functions while
+-- leaving extension-owned functions (for example fuzzystrmatch/levenshtein_less_equal
+-- and pg_trgm runtime helpers) on their extension defaults; those are used by
+-- normal runtime search queries.
+DO $$
+DECLARE
+  v_fn regprocedure;
+BEGIN
+  FOR v_fn IN
+    SELECT p.oid::regprocedure
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_proc'::regclass
+          AND d.objid = p.oid
+          AND d.deptype = 'e'
+      )
+  LOOP
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, paperclip_app', v_fn);
+  END LOOP;
+END $$;--> statement-breakpoint
 DO $$
 DECLARE
   v_sequence text;

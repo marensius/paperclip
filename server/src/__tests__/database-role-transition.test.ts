@@ -33,6 +33,7 @@ import { createDbAdapterAuthSessionStore } from "../services/device-login-servic
 import { pluginStateStore } from "../services/plugin-state-store.js";
 import { pluginJobStore } from "../services/plugin-job-store.js";
 import { withSlackBoardLease } from "../services/slack-board-lease.js";
+import { parseTaskSearch, taskSearchCtes } from "../services/task-search.js";
 
 const postgresSupport = await getEmbeddedPostgresTestSupport();
 const describePostgres = postgresSupport.supported ? describe : describe.skip;
@@ -251,6 +252,8 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
       non_required_trigger_execute: boolean;
       allowed_sequence_usage: boolean;
       allowed_sequence_update: boolean;
+      levenshtein_execute: boolean;
+      pg_trgm_similarity_execute: boolean;
     }>(sql`
       select
         has_function_privilege('paperclip_app', 'public.finalize_run_status(uuid,uuid,uuid,text,text)', 'EXECUTE') as finalize_execute,
@@ -258,7 +261,9 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
         has_function_privilege('paperclip_app', 'public.remove_deleted_agent_from_inbox_policy_allowlists()', 'EXECUTE') as revoked_cleanup_execute,
         has_function_privilege('paperclip_app', 'public.paperclip_bump_issue_status_version()', 'EXECUTE') as non_required_trigger_execute,
         has_sequence_privilege('paperclip_app', 'public.heartbeat_run_events_id_seq', 'USAGE') as allowed_sequence_usage,
-        has_sequence_privilege('paperclip_app', 'public.heartbeat_run_events_id_seq', 'UPDATE') as allowed_sequence_update
+        has_sequence_privilege('paperclip_app', 'public.heartbeat_run_events_id_seq', 'UPDATE') as allowed_sequence_update,
+        has_function_privilege('paperclip_app', 'public.levenshtein_less_equal(text,text,integer)', 'EXECUTE') as levenshtein_execute,
+        has_function_privilege('paperclip_app', 'public.similarity(text,text)', 'EXECUTE') as pg_trgm_similarity_execute
     `);
     expect(functionAndSequence[0]).toEqual({
       finalize_execute: true,
@@ -267,6 +272,8 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
       non_required_trigger_execute: false,
       allowed_sequence_usage: true,
       allowed_sequence_update: false,
+      levenshtein_execute: true,
+      pg_trgm_similarity_execute: true,
     });
     await expect(appDb.execute(sql`select public.remove_deleted_agent_from_inbox_policy_allowlists()`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
@@ -276,6 +283,26 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
       .resolves.toBeDefined();
     await expect(appDb.execute(sql`select setval('public.heartbeat_run_events_id_seq', 1, false)`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
+  });
+
+  it("lets paperclip_app run fuzzy task search through extension functions", async () => {
+    const companyId = randomUUID();
+    await appDb.execute(sql`
+      insert into public.companies (id, name, issue_prefix)
+      values (${companyId}::uuid, 'B4 fuzzy fixture', ${`F${companyId.slice(0, 6).toUpperCase()}`})
+    `);
+    await appDb.execute(sql`
+      insert into public.issues (company_id, title, identifier)
+      values (${companyId}::uuid, 'Paperclip fenced runtime', ${`F${companyId.slice(0, 6).toUpperCase()}-1`})
+    `);
+    const search = parseTaskSearch("paperclap");
+    const result = await appDb.execute(sql`
+      ${taskSearchCtes(companyId, search, false)}
+      select id from matched
+    `);
+    expect(result.length).toBeGreaterThan(0);
+    await expect(appDb.execute(sql`select public.levenshtein_less_equal('paperclip', 'paperclap', 2)`))
+      .resolves.toBeDefined();
   });
 
   it("lets the non-superuser runtime perform normal app writes without being able to touch guard columns", async () => {
