@@ -73,8 +73,9 @@ export interface LogActivityInput {
 
 
 export async function createActivityDetailsRedactor(db: Db) {
-  const enabled = activeFencedTransactionFor(db)
-    ? await fencedInstanceCensorUsernameFlag(db)
+  const activeFence = activeFencedTransactionFor(db);
+  const enabled = activeFence
+    ? await fencedInstanceCensorUsernameFlag(db, activeFence.fence.companyId, activeFence.fence.agentId)
     : (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs;
   const currentUserRedactionOptions = { enabled };
   return (details: Record<string, unknown> | null) => (

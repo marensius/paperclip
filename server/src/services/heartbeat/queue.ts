@@ -3525,92 +3525,101 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const reason = issueCancelled
               ? "Cancelled because the issue was cancelled before the scheduled retry became due"
               : "Cancelled because the issue was reassigned before the scheduled retry became due";
-            const cancelled = await tx
-              .update(heartbeatRuns)
-              .set({
-                status: "cancelled",
-                finishedAt: now,
-                error: reason,
-                errorCode: issueCancelled
-                  ? "issue_cancelled"
-                  : "issue_reassigned",
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(heartbeatRuns.id, scheduledRun.id),
-                  eq(heartbeatRuns.status, "scheduled_retry"),
-                ),
-              )
-              .returning()
-              .then((rows) => rows[0] ?? null);
-
-            if (!cancelled) return false;
-
-            if (scheduledRun.wakeupRequestId) {
-              await tx
-                .update(agentWakeupRequests)
-                .set({
-                  status: "cancelled",
-                  finishedAt: now,
-                  error: reason,
-                  updatedAt: now,
-                })
-                .where(
-                  eq(agentWakeupRequests.id, scheduledRun.wakeupRequestId),
-                );
-            }
-
-            if (issue.executionRunId === scheduledRun.id) {
-              await tx
-                .update(issues)
-                .set({
-                  executionRunId: null,
-                  executionAgentNameKey: null,
-                  executionLockedAt: null,
-                  updatedAt: now,
-                })
-                .where(
-                  and(
-                    eq(issues.id, issue.id),
-                    eq(issues.executionRunId, scheduledRun.id),
-                  ),
-                );
-            }
-
-            const eventSeq = await allocateHeartbeatRunEventSeq(
+            const cancelled = await fencedTransaction(
               tx as unknown as Db,
-              cancelled.id,
+              { companyId: scheduledRun.companyId, agentId: scheduledRun.agentId },
+              async (retryTx) => {
+                const cancelledRow = await retryTx
+                  .update(heartbeatRuns)
+                  .set({
+                    status: "cancelled",
+                    finishedAt: now,
+                    error: reason,
+                    errorCode: issueCancelled
+                      ? "issue_cancelled"
+                      : "issue_reassigned",
+                    updatedAt: now,
+                  })
+                  .where(
+                    and(
+                      eq(heartbeatRuns.id, scheduledRun.id),
+                      eq(heartbeatRuns.status, "scheduled_retry"),
+                    ),
+                  )
+                  .returning()
+                  .then((rows) => rows[0] ?? null);
+
+                if (!cancelledRow) return null;
+
+                if (scheduledRun.wakeupRequestId) {
+                  await retryTx
+                    .update(agentWakeupRequests)
+                    .set({
+                      status: "cancelled",
+                      finishedAt: now,
+                      error: reason,
+                      updatedAt: now,
+                    })
+                    .where(
+                      eq(agentWakeupRequests.id, scheduledRun.wakeupRequestId),
+                    );
+                }
+
+                if (issue.executionRunId === scheduledRun.id) {
+                  await retryTx
+                    .update(issues)
+                    .set({
+                      executionRunId: null,
+                      executionAgentNameKey: null,
+                      executionLockedAt: null,
+                      updatedAt: now,
+                    })
+                    .where(
+                      and(
+                        eq(issues.id, issue.id),
+                        eq(issues.executionRunId, scheduledRun.id),
+                      ),
+                    );
+                }
+
+                const eventSeq = await allocateHeartbeatRunEventSeq(
+                  retryTx as unknown as Db,
+                  cancelledRow.id,
+                );
+
+                await retryTx.insert(heartbeatRunEvents).values({
+                  companyId: cancelledRow.companyId,
+                  runId: cancelledRow.id,
+                  agentId: cancelledRow.agentId,
+                  seq: eventSeq,
+                  eventType: "lifecycle",
+                  stream: "system",
+                  level: "warn",
+                  message: issueCancelled
+                    ? "Scheduled retry cancelled because issue was cancelled before it became due"
+                    : "Scheduled retry cancelled because issue ownership changed before it became due",
+                  payload: {
+                    issueId: issue.id,
+                    issueStatus: issue.status,
+                    scheduledRetryAttempt: cancelledRow.scheduledRetryAttempt,
+                    scheduledRetryAt: cancelledRow.scheduledRetryAt
+                      ? new Date(cancelledRow.scheduledRetryAt).toISOString()
+                      : null,
+                    scheduledRetryReason: cancelledRow.scheduledRetryReason,
+                    previousRetryAgentId: cancelledRow.agentId,
+                    currentAssigneeAgentId: issue.assigneeAgentId,
+                  },
+                });
+                await retryTx
+                  .update(heartbeatRuns)
+                  .set({ nextEventSeq: eventSeq + 1, updatedAt: now })
+                  .where(eq(heartbeatRuns.id, cancelledRow.id));
+
+                return cancelledRow;
+              },
             );
 
-            await tx.insert(heartbeatRunEvents).values({
-              companyId: cancelled.companyId,
-              runId: cancelled.id,
-              agentId: cancelled.agentId,
-              seq: eventSeq,
-              eventType: "lifecycle",
-              stream: "system",
-              level: "warn",
-              message: issueCancelled
-                ? "Scheduled retry cancelled because issue was cancelled before it became due"
-                : "Scheduled retry cancelled because issue ownership changed before it became due",
-              payload: {
-                issueId: issue.id,
-                issueStatus: issue.status,
-                scheduledRetryAttempt: cancelled.scheduledRetryAttempt,
-                scheduledRetryAt: cancelled.scheduledRetryAt
-                  ? new Date(cancelled.scheduledRetryAt).toISOString()
-                  : null,
-                scheduledRetryReason: cancelled.scheduledRetryReason,
-                previousRetryAgentId: cancelled.agentId,
-                currentAssigneeAgentId: issue.assigneeAgentId,
-              },
-            });
-            await tx
-              .update(heartbeatRuns)
-              .set({ nextEventSeq: eventSeq + 1, updatedAt: now })
-              .where(eq(heartbeatRuns.id, cancelled.id));
-
+            if (!cancelled) return false;
             cancelledRunsToEmit.push(cancelled);
 
             return true;
@@ -3661,42 +3670,51 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issue.assigneeAgentId &&
             activeExecutionRun.agentId !== issue.assigneeAgentId
           ) {
-            const cancelled = await tx
-              .update(heartbeatRuns)
-              .set({
-                status: "cancelled",
-                finishedAt: new Date(),
-                error:
-                  "Execution lock released after issue reassigned to a different agent",
-                errorCode: "lock_released_on_reassignment",
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(heartbeatRuns.id, activeExecutionRun.id),
-                  eq(heartbeatRuns.status, activeExecutionRun.status),
-                ),
-              )
-              .returning();
-            if (cancelled.length > 0) {
-              cancelledRunsToEmit.push(cancelled[0]);
-              if (activeExecutionRun.wakeupRequestId) {
-                await tx
-                  .update(agentWakeupRequests)
+            const reassignedRun = activeExecutionRun;
+            const cancelled = await fencedTransaction(
+              tx as unknown as Db,
+              { companyId: reassignedRun.companyId, agentId: reassignedRun.agentId },
+              async (releaseTx) => {
+                const now = new Date();
+                const rows = await releaseTx
+                  .update(heartbeatRuns)
                   .set({
                     status: "cancelled",
-                    finishedAt: new Date(),
+                    finishedAt: now,
                     error:
                       "Execution lock released after issue reassigned to a different agent",
-                    updatedAt: new Date(),
+                    errorCode: "lock_released_on_reassignment",
+                    updatedAt: now,
                   })
                   .where(
-                    eq(
-                      agentWakeupRequests.id,
-                      activeExecutionRun.wakeupRequestId,
+                    and(
+                      eq(heartbeatRuns.id, reassignedRun.id),
+                      eq(heartbeatRuns.status, reassignedRun.status),
                     ),
-                  );
-              }
+                  )
+                  .returning();
+                if (rows.length > 0 && reassignedRun.wakeupRequestId) {
+                  await releaseTx
+                    .update(agentWakeupRequests)
+                    .set({
+                      status: "cancelled",
+                      finishedAt: now,
+                      error:
+                        "Execution lock released after issue reassigned to a different agent",
+                      updatedAt: now,
+                    })
+                    .where(
+                      eq(
+                        agentWakeupRequests.id,
+                        reassignedRun.wakeupRequestId,
+                      ),
+                    );
+                }
+                return rows;
+              },
+            );
+            if (cancelled.length > 0) {
+              cancelledRunsToEmit.push(cancelled[0]);
               activeExecutionRun = null;
             }
           }

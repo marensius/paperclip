@@ -71,6 +71,8 @@ const fenceContext = new AsyncLocalStorage<FenceContext>();
 const fencedAwareDbs = new WeakSet<object>();
 let sharedPool: FencedParticipantPool | null = null;
 let sharedPoolUrl: string | null = null;
+let sharedPoolVerified = false;
+let sharedPoolExplicitlyConfigured = false;
 
 export function createFencedParticipantPool(
   options: FencedParticipantPoolOptions = {},
@@ -106,24 +108,53 @@ export async function verifyFencedParticipantPoolReady(pool: FencedParticipantPo
   }
 }
 
+/**
+ * Only a pool whose runtime role authenticated as paperclip_fenced is exposed
+ * to runtime consumers. A configured-but-unverified pool is disabled until
+ * verification succeeds, so fence_support, wrappers, heartbeats, and writers
+ * all agree on fail-closed state.
+ */
 export function getSharedFencedParticipantPool(): FencedParticipantPool | null {
-  if (sharedPool) return sharedPool;
+  if (sharedPoolVerified && sharedPool) return sharedPool;
+  if (sharedPool || sharedPoolExplicitlyConfigured) return null;
   const url = process.env.PAPERCLIP_FENCED_DATABASE_URL?.trim() ?? "";
   if (!url) return null;
   sharedPool = createFencedParticipantPool({ url });
   sharedPoolUrl = sharedPool ? url : null;
-  return sharedPool;
+  sharedPoolVerified = false;
+  sharedPoolExplicitlyConfigured = true;
+  return null;
 }
 
-export function configureSharedFencedParticipantPool(pool: FencedParticipantPool | null): void {
+export function isSharedFencedParticipantPoolVerified(): boolean {
+  return sharedPoolVerified && sharedPool !== null;
+}
+
+export function configureSharedFencedParticipantPool(
+  pool: FencedParticipantPool | null,
+  options?: { verified?: boolean },
+): void {
   sharedPool = pool;
   sharedPoolUrl = pool ? pool.url : null;
+  sharedPoolVerified = Boolean(pool && options?.verified === true);
+  sharedPoolExplicitlyConfigured = true;
+}
+
+export async function verifyAndConfigureSharedFencedParticipantPool(
+  pool: FencedParticipantPool,
+): Promise<boolean> {
+  const ready = await verifyFencedParticipantPoolReady(pool);
+  configureSharedFencedParticipantPool(pool, { verified: ready });
+  if (!ready) await pool.close?.().catch(() => undefined);
+  return ready;
 }
 
 export async function resetSharedFencedParticipantPoolForTests(): Promise<void> {
   const pool = sharedPool;
   sharedPool = null;
   sharedPoolUrl = null;
+  sharedPoolVerified = false;
+  sharedPoolExplicitlyConfigured = false;
   await pool?.close?.();
 }
 
@@ -164,11 +195,17 @@ export async function getFencedTransactionIdentity(tx: Db): Promise<{
   };
 }
 
-export async function issueCapabilityForAgent(
+export async function acquireAgentSessionFenceLock(
   tx: Db,
   companyId: string,
   agentId: string,
-): Promise<string> {
+): Promise<void> {
+  await tx.execute(sql`
+    select pg_advisory_xact_lock(hashtextextended(${`paperclip.agent_session_fence:${companyId}:${agentId}`}, 0))
+  `);
+}
+
+async function issueCapabilityNonce(tx: Db, companyId: string, agentId: string): Promise<string> {
   const rows = await tx.execute<{ nonce: string }>(sql`
     select paperclip_fence.issue_capability(${companyId}::uuid, ${agentId}::uuid) as nonce
   `);
@@ -176,54 +213,57 @@ export async function issueCapabilityForAgent(
   if (!nonce) {
     throw new FencedParticipantError("capability_issue_failed", "Fence capability issuance returned no nonce.");
   }
-  await tx.execute(sql`
-    select set_config('paperclip.agent_session_fence', ${`${companyId}:${agentId}:${nonce}`}, true)
-  `);
   return nonce;
 }
 
-/**
- * Acquire the per-agent fence as the first lock-taking statement in a
- * participant transaction, issue the private capability, and install its
- * transaction-local GUC.
- */
-export async function lockAgentSessionFence(
+async function applyFenceCapabilityGuc(
   tx: Db,
   companyId: string,
   agentId: string,
-): Promise<LockedAgentSessionFence> {
-  const roleRows = await tx.execute<{ session_user: string }>(sql`select session_user::text as session_user`);
-  if (roleRows[0]?.session_user !== "paperclip_fenced") {
-    throw new FencedParticipantError(
-      "fenced_role_required",
-      "Participant fence transactions require the paperclip_fenced login role.",
-    );
-  }
-  const rows = await tx.execute<{
-    id: string;
-    company_id: string;
-    status: string | null;
-    lifecycle_state: string | null;
-    lifecycle_version: number | string;
-    session_reset_epoch: number | string;
-    session_write_guard: string;
-    terminated_at: Date | string | null;
-  }>(sql`
+  nonce: string,
+): Promise<void> {
+  await tx.execute(sql`
+    select set_config('paperclip.agent_session_fence', ${`${companyId}:${agentId}:${nonce}`}, true)
+  `);
+}
+
+export async function issueCapabilityForAgent(
+  tx: Db,
+  companyId: string,
+  agentId: string,
+): Promise<string> {
+  const nonce = await issueCapabilityNonce(tx, companyId, agentId);
+  await applyFenceCapabilityGuc(tx, companyId, agentId, nonce);
+  return nonce;
+}
+
+type AgentFenceRow = {
+  id: string;
+  company_id: string;
+  status: string | null;
+  lifecycle_state: string | null;
+  lifecycle_version: number | string;
+  session_reset_epoch: number | string;
+  session_write_guard: string;
+  terminated_at: Date | string | null;
+};
+
+async function readAgentFenceRow(
+  tx: Db,
+  companyId: string,
+  agentId: string,
+): Promise<AgentFenceRow | null> {
+  const rows = await tx.execute<AgentFenceRow>(sql`
     select id, company_id, status, lifecycle_state, lifecycle_version,
            session_reset_epoch, session_write_guard,
            case when lifecycle_state in ('terminated', 'rejected') then updated_at else null end as terminated_at
     from public.agents
     where id = ${agentId}::uuid and company_id = ${companyId}::uuid
-    for update
   `);
-  const row = rows[0];
-  if (!row) {
-    throw new FencedParticipantError(
-      "agent_not_found",
-      `Agent ${agentId} was not found in company ${companyId}.`,
-    );
-  }
-  const nonce = await issueCapabilityForAgent(tx, companyId, agentId);
+  return rows[0] ?? null;
+}
+
+function fenceFromRow(row: AgentFenceRow, nonce: string): LockedAgentSessionFence {
   return {
     agentId: row.id,
     companyId: row.company_id,
@@ -236,6 +276,39 @@ export async function lockAgentSessionFence(
     nonce,
     authoritative: true,
   };
+}
+
+/**
+ * Acquire the per-agent fence advisory lock, issue the private capability, and
+ * install its transaction-local GUC. The advisory lock serializes fenced
+ * transactions and guarded session resets for one agent without taking a row
+ * lock that would invert the application's company/issue/agent lock order.
+ */
+export async function lockAgentSessionFence(
+  tx: Db,
+  companyId: string,
+  agentId: string,
+  options?: { serializeAgent?: boolean },
+): Promise<LockedAgentSessionFence> {
+  const roleRows = await tx.execute<{ session_user: string }>(sql`select session_user::text as session_user`);
+  if (roleRows[0]?.session_user !== "paperclip_fenced") {
+    throw new FencedParticipantError(
+      "fenced_role_required",
+      "Participant fence transactions require the paperclip_fenced login role.",
+    );
+  }
+  if (options?.serializeAgent !== false) {
+    await acquireAgentSessionFenceLock(tx, companyId, agentId);
+  }
+  const row = await readAgentFenceRow(tx, companyId, agentId);
+  if (!row) {
+    throw new FencedParticipantError(
+      "agent_not_found",
+      `Agent ${agentId} was not found in company ${companyId}.`,
+    );
+  }
+  const nonce = await issueCapabilityForAgent(tx, companyId, agentId);
+  return fenceFromRow(row, nonce);
 }
 
 async function resolveFenceTarget(db: Db, target: FenceTarget): Promise<{ companyId: string; agentId: string }> {
@@ -301,7 +374,11 @@ async function isLegacySuperuserDb(db: Db): Promise<boolean> {
   return pending;
 }
 
-async function resolveLegacyFence(tx: Db, target: FenceTarget): Promise<LockedAgentSessionFence> {
+async function resolveLegacyFence(
+  tx: Db,
+  target: FenceTarget,
+  options?: { serializeAgent?: boolean },
+): Promise<LockedAgentSessionFence> {
   const fallback: LockedAgentSessionFence = {
     agentId: target.agentId ?? "",
     companyId: target.companyId ?? "",
@@ -344,37 +421,12 @@ async function resolveLegacyFence(tx: Db, target: FenceTarget): Promise<LockedAg
     }
   }
   if (!companyId || !agentId) return fallback;
-  const rows = await tx.execute<{
-    id: string;
-    company_id: string;
-    status: string | null;
-    lifecycle_state: string | null;
-    lifecycle_version: number | string;
-    session_reset_epoch: number | string;
-    session_write_guard: string;
-    terminated_at: Date | string | null;
-  }>(sql`
-    select id, company_id, status, lifecycle_state, lifecycle_version,
-           session_reset_epoch, session_write_guard,
-           case when lifecycle_state in ('terminated', 'rejected') then updated_at else null end as terminated_at
-    from public.agents
-    where id = ${agentId}::uuid and company_id = ${companyId}::uuid
-    for update
-  `);
-  const row = rows[0];
+  if (options?.serializeAgent !== false) {
+    await acquireAgentSessionFenceLock(tx, companyId, agentId);
+  }
+  const row = await readAgentFenceRow(tx, companyId, agentId);
   if (!row) return { ...fallback, agentId, companyId, authoritative: true };
-  return {
-    agentId: row.id,
-    companyId: row.company_id,
-    status: row.status,
-    lifecycleState: row.lifecycle_state,
-    lifecycleVersion: Number(row.lifecycle_version ?? 0),
-    sessionResetEpoch: Number(row.session_reset_epoch ?? 0),
-    sessionWriteGuard: row.session_write_guard,
-    terminatedAt: row.terminated_at ?? null,
-    nonce: "",
-    authoritative: true,
-  };
+  return { ...fenceFromRow(row, ""), nonce: "" };
 }
 
 export async function fencedTransaction<T>(
@@ -385,21 +437,88 @@ export async function fencedTransaction<T>(
     lockTimeoutMs?: number;
     statementTimeoutMs?: number;
     requireFence?: boolean;
+    serializeAgent?: boolean;
   },
 ): Promise<T> {
   const active = fenceContext.getStore();
-  if (active?.tx && active.fence) {
+  const dbIsTransaction = Boolean(
+    db && typeof db === "object" && "nestedIndex" in (db as unknown as object),
+  );
+  const sameActiveTransaction = Boolean(active?.tx && active.fence && (
+    db === active.tx
+    || !dbIsTransaction
+    || (
+      typeof (db as { session?: unknown }).session === "object"
+      && (db as { session?: unknown }).session === (active.tx as unknown as { session?: unknown }).session
+    )
+  ));
+  if (sameActiveTransaction && active?.tx && active.fence) {
     const resolvedNested = await resolveFenceTarget(active.tx, target);
     if (
-      resolvedNested.companyId !== active.fence.companyId
-      || resolvedNested.agentId !== active.fence.agentId
+      resolvedNested.companyId === active.fence.companyId
+      && resolvedNested.agentId === active.fence.agentId
     ) {
-      throw new FencedParticipantError(
-        "fenced_nested_target_mismatch",
-        "A nested fenced transaction requested a different company or agent than the active fence.",
+      return fn(active.tx, active.fence);
+    }
+    // Cross-agent work inside an active fenced transaction (for example
+    // cancelling a reassigned agent's stale scheduled retry) runs with its own
+    // capability in the same transaction. Switch the transaction-local GUC for
+    // the duration of the callback and restore the active capability after.
+    if (!active.pool || !active.fence.nonce) {
+      if (typeof (active.tx as { execute?: unknown }).execute !== "function") {
+        return fn(active.tx, {
+          agentId: resolvedNested.agentId,
+          companyId: resolvedNested.companyId,
+          status: null,
+          lifecycleState: null,
+          lifecycleVersion: 0,
+          sessionResetEpoch: 0,
+          sessionWriteGuard: "observe",
+          terminatedAt: null,
+          nonce: "",
+          authoritative: false,
+        });
+      }
+      const row = await readAgentFenceRow(active.tx, resolvedNested.companyId, resolvedNested.agentId);
+      if (!row) {
+        throw new FencedParticipantError(
+          "agent_not_found",
+          `Agent ${resolvedNested.agentId} was not found in company ${resolvedNested.companyId}.`,
+        );
+      }
+      const nestedFence = { ...fenceFromRow(row, ""), nonce: "" };
+      return fenceContext.run(
+        { ...active, fence: nestedFence, target: resolvedNested },
+        () => fn(active.tx!, nestedFence),
       );
     }
-    return fn(active.tx, active.fence);
+    const row = await readAgentFenceRow(active.tx, resolvedNested.companyId, resolvedNested.agentId);
+    if (!row) {
+      throw new FencedParticipantError(
+        "agent_not_found",
+        `Agent ${resolvedNested.agentId} was not found in company ${resolvedNested.companyId}.`,
+      );
+    }
+    const nestedNonce = await issueCapabilityNonce(active.tx, resolvedNested.companyId, resolvedNested.agentId);
+    await applyFenceCapabilityGuc(active.tx, resolvedNested.companyId, resolvedNested.agentId, nestedNonce);
+    const nestedFence = fenceFromRow(row, nestedNonce);
+    try {
+      return await fenceContext.run(
+        { ...active, fence: nestedFence, target: resolvedNested },
+        () => fn(active.tx!, nestedFence),
+      );
+    } finally {
+      try {
+        await applyFenceCapabilityGuc(
+          active.tx,
+          active.fence.companyId,
+          active.fence.agentId,
+          active.fence.nonce,
+        );
+      } catch {
+        // If the transaction aborted, the capability GUC is discarded with it.
+      }
+    }
   }
   const pool = getSharedFencedParticipantPool();
   if (!pool) {
@@ -417,7 +536,7 @@ export async function fencedTransaction<T>(
     }
     return db.transaction(async (transaction) => {
       const tx = transaction as unknown as Db;
-      const legacyFence = await resolveLegacyFence(tx, target);
+      const legacyFence = await resolveLegacyFence(tx, target, { serializeAgent: options?.serializeAgent });
       return fenceContext.run({ tx, fence: legacyFence, fenceTransactions: true }, () =>
         fn(tx, legacyFence));
     });
@@ -426,7 +545,9 @@ export async function fencedTransaction<T>(
   return pool.db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
     await setFenceTimeouts(tx, options);
-    const fence = await lockAgentSessionFence(tx, resolved.companyId, resolved.agentId);
+    const fence = await lockAgentSessionFence(tx, resolved.companyId, resolved.agentId, {
+      serializeAgent: options?.serializeAgent,
+    });
     return fenceContext.run({ tx, fence, pool, fenceTransactions: true }, () => fn(tx, fence));
   });
 }

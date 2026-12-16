@@ -35,6 +35,7 @@ import {
   getFencedTransactionIdentity,
   getSharedFencedParticipantPool,
   resetSharedFencedParticipantPoolForTests,
+  verifyAndConfigureSharedFencedParticipantPool,
 } from "../services/fenced-participant-pool.js";
 import {
   startApplicationInstanceHeartbeat,
@@ -74,7 +75,7 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await adminDb.execute(sql.raw(`alter role paperclip_app password '${appPassword}'`));
     fencedDb = createDb(urlWithCredentials(database.connectionString, "paperclip_fenced", fencedPassword));
     appDb = createDb(urlWithCredentials(database.connectionString, "paperclip_app", appPassword));
-    configureSharedFencedParticipantPool(createFencedParticipantPool({ db: fencedDb }));
+    configureSharedFencedParticipantPool(createFencedParticipantPool({ db: fencedDb }), { verified: true });
     runtimeDb = createFencedParticipantAwareDb(appDb);
   }, 30_000);
 
@@ -280,6 +281,36 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
       ) as t(table_name)
     `);
     expect(credentialTables.every((row) => row.can_select === false)).toBe(true);
+    const explicitReadChecks = await adminDb.execute<{ table_name: string; can_select: boolean }>(sql`
+      select t.table_name, has_table_privilege('paperclip_fenced', format('public.%I', t.table_name), 'SELECT') as can_select
+      from (values
+        ('email_messages'),
+        ('instance_settings'),
+        ('tool_connections'),
+        ('plugins'),
+        ('mcp_event_subscriptions'),
+        ('company_secrets'),
+        ('agents'),
+        ('issues'),
+        ('heartbeat_runs'),
+        ('budget_policies'),
+        ('issue_comments')
+      ) as t(table_name)
+    `);
+    const readByTable = Object.fromEntries(explicitReadChecks.map((row) => [row.table_name, row.can_select]));
+    expect(readByTable).toMatchObject({
+      email_messages: false,
+      instance_settings: false,
+      tool_connections: false,
+      plugins: false,
+      mcp_event_subscriptions: false,
+      company_secrets: false,
+      agents: true,
+      issues: true,
+      heartbeat_runs: true,
+      budget_policies: true,
+      issue_comments: true,
+    });
     const { companyId, agentId } = await seedAgent();
     const runId = randomUUID();
     await adminDb.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "queued" });
@@ -1110,7 +1141,7 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
       expect(run?.status).toBe("queued");
       expect(Number(run?.sessionResetEpoch)).toBe(2);
     } finally {
-      configureSharedFencedParticipantPool(sharedPool);
+      configureSharedFencedParticipantPool(sharedPool, { verified: true });
     }
   });
 
@@ -1134,22 +1165,22 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     deps.canStartNewExternalBotWork.mockResolvedValue(true);
     const queue = createHeartbeatQueue(runtimeDb, deps);
 
-    let releaseAdmin!: () => void;
-    const holdAdmin = new Promise<void>((resolve) => { releaseAdmin = resolve; });
-    const adminReady = new Promise<void>((resolve) => {
-      void adminDb.transaction(async (tx) => {
-        const updated = await tx.update(agents).set({
-          status: "terminated",
-          lifecycleState: "terminated",
-          lifecycleVersion: 2,
-          updatedAt: new Date(),
-        }).where(eq(agents.id, agentId)).returning({ id: agents.id });
-        expect(updated).toHaveLength(1);
-        resolve();
-        await holdAdmin;
-      });
+    let releaseWriter!: () => void;
+    const holdWriter = new Promise<void>((resolve) => { releaseWriter = resolve; });
+    let writerReady!: () => void;
+    const ready = new Promise<void>((resolve) => { writerReady = resolve; });
+    const writer = fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      const updated = await tx.update(agents).set({
+        status: "terminated",
+        lifecycleState: "terminated",
+        lifecycleVersion: 2,
+        updatedAt: new Date(),
+      }).where(eq(agents.id, agentId)).returning({ id: agents.id });
+      expect(updated).toHaveLength(1);
+      writerReady();
+      await holdWriter;
     });
-    await adminReady;
+    await ready;
     const pending = queue.enqueueWakeup(agentId, {
       source: "assignment",
       triggerDetail: "system",
@@ -1158,13 +1189,171 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
       requestedByActorType: "user",
       requestedByActorId: "board",
     });
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    releaseAdmin();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    releaseWriter();
+    await writer;
     await expect(pending).rejects.toMatchObject({
       status: 409,
       details: { reason: "agent_state_changed" },
     });
     expect(await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
     expect(await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId))).toHaveLength(0);
+  });
+
+  it("does not hold an agent row lock that inverts accounting or issue-first lock order", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const issueId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Lock order task",
+      identifier: `LO-${issueId.slice(0, 4)}`,
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      responsibleUserId: "board-user",
+      statusVersion: 1,
+    });
+    let releaseFence!: () => void;
+    const holdFence = new Promise<void>((resolve) => { releaseFence = resolve; });
+    let fenceReady!: () => void;
+    const ready = new Promise<void>((resolve) => { fenceReady = resolve; });
+    const held = fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      await tx.insert(agentTaskSessions).values({
+        companyId,
+        agentId,
+        adapterType: "opencode_local",
+        taskKey: randomUUID(),
+        sessionDisplayId: "ses_held_fence",
+      });
+      fenceReady();
+      await holdFence;
+    });
+    await ready;
+    const withTimeout = <T,>(promise: Promise<T>) => Promise.race([
+      promise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("lock_order_deadlock_timeout")), 2_000)),
+    ]);
+    try {
+      // Company -> agent accounting/lifecycle lock order must not wait on the fence.
+      await withTimeout(adminDb.transaction(async (tx) => {
+        await tx.select({ id: companies.id }).from(companies)
+          .where(eq(companies.id, companyId)).for("no key update");
+        await tx.update(agents).set({ name: "Updated during fence" }).where(eq(agents.id, agentId));
+      }));
+      // Issue -> protected writer (FK key-share on agent) must not wait on the fence either.
+      await withTimeout(adminDb.transaction(async (tx) => {
+        await tx.select({ id: issues.id }).from(issues)
+          .where(eq(issues.id, issueId)).for("update");
+        await tx.insert(agentWakeupRequests).values({
+          companyId,
+          agentId,
+          source: "automation",
+          status: "cancelled",
+          payload: { issueId },
+        });
+      }));
+    } finally {
+      releaseFence();
+      await held;
+    }
+  });
+
+  it("runs cross-agent scheduled-retry cancellation with the other agent capability under an active fence", async () => {
+    const companyId = randomUUID();
+    const oldAgentId = randomUUID();
+    const newAgentId = randomUUID();
+    const issueId = randomUUID();
+    const wakeId = randomUUID();
+    const oldRunId = randomUUID();
+    await adminDb.insert(companies).values({
+      id: companyId,
+      name: "Reassign fixture",
+      issuePrefix: `R${companyId.slice(0, 8).toUpperCase()}`,
+      defaultResponsibleUserId: "board-user",
+    });
+    await adminDb.insert(agents).values([
+      {
+        id: oldAgentId, companyId, name: "Old assignee", adapterType: "opencode_local",
+        status: "idle", lifecycleState: "ready", lifecycleVersion: 1, sessionResetEpoch: 1,
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      },
+      {
+        id: newAgentId, companyId, name: "New assignee", adapterType: "opencode_local",
+        status: "idle", lifecycleState: "ready", lifecycleVersion: 1, sessionResetEpoch: 1,
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      },
+    ]);
+    await adminDb.insert(issues).values({
+      id: issueId, companyId, title: "Reassigned task", identifier: `RA-${issueId.slice(0, 4)}`,
+      status: "in_progress", assigneeAgentId: newAgentId, responsibleUserId: "board-user", statusVersion: 1,
+    });
+    await adminDb.insert(agentWakeupRequests).values({
+      id: wakeId, companyId, agentId: oldAgentId, source: "automation", status: "scheduled_retry",
+      payload: { issueId },
+    });
+    await adminDb.insert(heartbeatRuns).values({
+      id: oldRunId, companyId, agentId: oldAgentId, scopeKind: "issue", issueId,
+      status: "scheduled_retry", wakeupRequestId: wakeId, contextSnapshot: { issueId },
+    });
+    await adminDb.execute(sql`update agents set session_write_guard = 'enforced' where id in (${oldAgentId}, ${newAgentId})`);
+    const queueDb = createFencedParticipantAwareDb(adminDb);
+    const state = createHeartbeatRunState(queueDb);
+    const deps = createHeartbeatQueueTestDependencies(queueDb);
+    deps.getAgent.mockImplementation(async (id) => state.getAgent(id));
+    deps.instanceSettings.getExperimental.mockResolvedValue({ enableCases: false, enableAgentChat: false } as never);
+    deps.canStartNewExternalBotWork.mockResolvedValue(true);
+    const queue = createHeartbeatQueue(queueDb, deps);
+
+    const admitted = await queue.enqueueWakeup(newAgentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId },
+      requestedByActorType: "user",
+      requestedByActorId: "board",
+    });
+    expect(admitted?.agentId).toBe(newAgentId);
+    const [oldRun] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, oldRunId));
+    expect(oldRun.status).toBe("cancelled");
+    expect(oldRun.errorCode).toBe("issue_reassigned");
+    const [oldWake] = await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(oldWake.status).toBe("cancelled");
+    const [event] = await adminDb.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, oldRunId));
+    expect(event?.agentId).toBe(oldAgentId);
+  });
+
+  it("does not expose a configured fenced pool that authenticates as the wrong role", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const wrongPool = createFencedParticipantPool({ db: appDb });
+    configureSharedFencedParticipantPool(wrongPool);
+    expect(getSharedFencedParticipantPool()).toBeNull();
+    await expect(verifyAndConfigureSharedFencedParticipantPool(wrongPool)).resolves.toBe(false);
+    expect(getSharedFencedParticipantPool()).toBeNull();
+    await expect(fencedTransaction(appDb, { companyId, agentId }, async () => "never"))
+      .rejects.toMatchObject({ code: "fenced_pool_unconfigured" });
+    await writeApplicationInstanceHeartbeat(appDb, {
+      instanceId: "unverified-pool-heartbeat",
+      buildCommit: "b".repeat(40),
+      startedAt: new Date(),
+      fenceSupport: true,
+    });
+    const [row] = await adminDb.select().from(applicationInstances)
+      .where(eq(applicationInstances.instanceId, "unverified-pool-heartbeat"));
+    expect(row?.fenceSupport).toBe(false);
+    configureSharedFencedParticipantPool(createFencedParticipantPool({ db: fencedDb }), { verified: true });
+  });
+
+  it("requires an active capability for the fenced censor-username flag function", async () => {
+    const { companyId, agentId } = await seedAgent();
+    await expect(fencedDb.execute(sql`
+      select paperclip_fence.fenced_instance_censor_username_flag(${companyId}::uuid, ${agentId}::uuid)
+    `)).rejects.toMatchObject({ cause: { code: "PC001" } });
+    const enabled = await fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) => {
+      const rows = await tx.execute<{ enabled: boolean }>(sql`
+        select paperclip_fence.fenced_instance_censor_username_flag(${companyId}::uuid, ${agentId}::uuid) as enabled
+      `);
+      return rows[0]?.enabled;
+    });
+    expect(typeof enabled).toBe("boolean");
   });
 });

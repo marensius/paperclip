@@ -129,7 +129,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
         const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update", command === "reconcile" ? { skipLocked: true } : undefined);
         if (!agent) return null;
         return changeLockedAgent(tx, effects, agent, command, options);
-      });
+      }, { fence: { companyId: existing.companyId, agentId: id } });
     },
     async claim(id, owner, now) {
       const [agent] = await db.update(agents).set({

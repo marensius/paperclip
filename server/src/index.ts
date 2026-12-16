@@ -1,4 +1,4 @@
-import { configureSharedFencedParticipantPool, createFencedParticipantPool, ensureFencedParticipantAwareDb, verifyFencedParticipantPoolReady } from "./services/fenced-participant-pool.js";
+import { createFencedParticipantPool, ensureFencedParticipantAwareDb, verifyAndConfigureSharedFencedParticipantPool } from "./services/fenced-participant-pool.js";
 import { startApplicationInstanceHeartbeat } from "./services/application-instance-heartbeat.js";
 import { resolveMigrationConnectionString } from "./services/database-migration-role.js";
 import { installStdoutEpipeGuard } from "./stdout-epipe-guard.js";
@@ -703,10 +703,9 @@ async function startServerWithDatabaseTeardown(
   const configuredFencedParticipantPool = createFencedParticipantPool();
   let fencedParticipantPoolReady = false;
   if (configuredFencedParticipantPool) {
-    configureSharedFencedParticipantPool(configuredFencedParticipantPool);
-    fencedParticipantPoolReady = await verifyFencedParticipantPoolReady(configuredFencedParticipantPool);
+    fencedParticipantPoolReady = await verifyAndConfigureSharedFencedParticipantPool(configuredFencedParticipantPool);
     if (!fencedParticipantPoolReady) {
-      logger.error("Configured PAPERCLIP_FENCED_DATABASE_URL did not authenticate as paperclip_fenced; fence_support remains false");
+      logger.error("Configured PAPERCLIP_FENCED_DATABASE_URL did not authenticate as paperclip_fenced; pool disabled and fence_support remains false");
     }
   }
   if (configuredFencedParticipantPool && fencedParticipantPoolReady) {

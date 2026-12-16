@@ -34,11 +34,166 @@
 -- needs only SELECT/INSERT/UPDATE; no DELETE and no role escalation.
 GRANT SELECT, INSERT, UPDATE ON public.application_instances TO paperclip_app;--> statement-breakpoint
 
--- B6: fenced participant transactions execute existing read helpers across
--- public state (issue context, authorization, budgets, wake queue). Read access
--- is therefore granted across public while credential/secret tables stay
--- private; all write privileges remain explicit per table/column below.
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO paperclip_fenced;--> statement-breakpoint
+-- B6: explicit least-privilege read grants for the tables read by fenced
+-- participant transactions and their shared read helpers. No blanket
+-- schema-wide SELECT is granted. Credential, secret, auth, plugin-private,
+-- control-plane and third-party integration tables stay unreadable.
+DO $$
+DECLARE
+  v_table text;
+BEGIN
+  FOREACH v_table IN ARRAY ARRAY[
+    'accounting_runtime_baselines',
+    'activity_log',
+    'agent_commentary',
+    'agent_config_revisions',
+    'agent_instruction_heads',
+    'agent_instruction_revisions',
+    'agent_instruction_working_copies',
+    'agent_memberships',
+    'agent_runtime_state',
+    'agent_session_fence_cutovers',
+    'agent_session_goal_actions',
+    'agent_session_reset_request_tombstones',
+    'agent_session_reset_requests',
+    'agent_task_sessions',
+    'agent_wakeup_requests',
+    'agents',
+    'application_instances',
+    'approval_comments',
+    'approvals',
+    'assets',
+    'billing_invoice_lines',
+    'billing_invoices',
+    'budget_incidents',
+    'budget_policies',
+    'budget_reservations',
+    'browser_use_runs',
+    'case_access_sources',
+    'chat_actions',
+    'chat_agent_routes',
+    'chat_completion_deliveries',
+    'chat_conversations',
+    'chat_deliveries',
+    'chat_endpoint_leases',
+    'chat_endpoint_resources',
+    'chat_endpoints',
+    'chat_message_links',
+    'chat_publications',
+    'chat_sdk_state',
+    'chat_task_handoffs',
+    'case_attachments',
+    'case_documents',
+    'case_events',
+    'case_handoffs',
+    'case_issue_links',
+    'case_labels',
+    'cases',
+    'companies',
+    'company_decision_models',
+    'company_fast_responses',
+    'company_logos',
+    'company_memberships',
+    'company_observability',
+    'company_prompt_injection_prevention',
+    'completion_contracts',
+    'cost_adjustments',
+    'cost_events',
+    'decision_effect_executions',
+    'decision_invocations',
+    'decision_queue_items',
+    'decision_queues',
+    'decision_target_issues',
+    'decisions',
+    'document_annotation_anchor_snapshots',
+    'document_annotation_comments',
+    'document_annotation_threads',
+    'document_memberships',
+    'document_revisions',
+    'documents',
+    'dot_runner_assignments',
+    'dot_runner_operations',
+    'environment_leases',
+    'environments',
+    'execution_workspace_repositories',
+    'execution_workspace_repository_access',
+    'execution_workspace_repository_roots',
+    'execution_workspace_restore_points',
+    'execution_workspace_runtime_leases',
+    'execution_workspaces',
+    'external_agent_holds',
+    'external_object_mentions',
+    'external_objects',
+    'finance_events',
+    'folders',
+    'goals',
+    'heartbeat_run_events',
+    'heartbeat_run_watchdog_decisions',
+    'heartbeat_runs',
+    'issue_access_grants',
+    'issue_approvals',
+    'issue_attachments',
+    'issue_comments',
+    'issue_create_idempotency_keys',
+    'issue_documents',
+    'issue_execution_decisions',
+    'issue_inbox_archives',
+    'issue_labels',
+    'issue_plan_decompositions',
+    'issue_question_response_deliveries',
+    'issue_read_states',
+    'issue_recovery_actions',
+    'issue_reference_mentions',
+    'issue_relations',
+    'issue_thread_interactions',
+    'issue_tree_hold_members',
+    'issue_tree_holds',
+    'issue_watchdogs',
+    'issue_work_products',
+    'issues',
+    'labels',
+    'managed_agent_profiles',
+    'muse_runner_assignments',
+    'muse_runner_operations',
+    'native_run_finalizations',
+    'native_run_results',
+    'principal_permission_grants',
+    'project_access_members',
+    'project_goals',
+    'project_memberships',
+    'project_workspaces',
+    'projects',
+    'prompt_injection_invocations',
+    'provider_billing_snapshots',
+    'remote_agent_profiles',
+    'resource_lifecycle_events',
+    'routine_documents',
+    'routine_revisions',
+    'routine_runs',
+    'routine_triggers',
+    'routines',
+    'run_identity_contexts',
+    'run_usage_receipts',
+    'runner_api_response_reservations',
+    'status_card_updates',
+    'status_cards',
+    'status_decision_effects',
+    'status_decisions',
+    'summary_slots',
+    'user_company_preferences',
+    'user_inbox_agent_policies',
+    'workspace_operations',
+    'workspace_runtime_services'
+  ] LOOP
+    IF to_regclass(format('public.%I', v_table)) IS NOT NULL THEN
+      EXECUTE format('GRANT SELECT ON public.%I TO paperclip_fenced', v_table);
+    END IF;
+  END LOOP;
+END $$;--> statement-breakpoint
+
+-- Defense in depth: ensure sensitive/private tables remain unreadable even if a
+-- previous broad read grant existed. None of these tables are read by fenced
+-- participant transactions.
 DO $$
 DECLARE
   v_table text;
@@ -67,6 +222,8 @@ BEGIN
     'chat_voice_inbound_calls',
     'chat_voice_sessions',
     'connection_grants',
+    'connection_grant_delegations',
+    'connection_grant_members',
     'connection_token_issuances',
     'invites',
     'join_requests',
@@ -98,7 +255,7 @@ BEGIN
     'instance_settings'
   ] LOOP
     IF to_regclass(format('public.%I', v_table)) IS NOT NULL THEN
-      EXECUTE format('REVOKE SELECT ON public.%I FROM paperclip_fenced', v_table);
+      EXECUTE format('REVOKE ALL ON public.%I FROM paperclip_fenced', v_table);
     END IF;
   END LOOP;
 END $$;--> statement-breakpoint
@@ -606,7 +763,10 @@ BEGIN
   RETURN v_count;
 END $$;--> statement-breakpoint
 
-CREATE OR REPLACE FUNCTION paperclip_fence.fenced_instance_censor_username_flag()
+CREATE OR REPLACE FUNCTION paperclip_fence.fenced_instance_censor_username_flag(
+  p_company_id uuid,
+  p_agent_id uuid
+)
 RETURNS boolean
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -615,9 +775,7 @@ AS $$
 DECLARE
   v_enabled boolean := false;
 BEGIN
-  IF session_user <> 'paperclip_fenced' THEN
-    RAISE EXCEPTION 'agent_session_fence_violation' USING ERRCODE = 'PC001';
-  END IF;
+  PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
   SELECT COALESCE((s.general->>'censorUsernameInLogs')::boolean, false)
   INTO v_enabled
   FROM public.instance_settings s
@@ -714,7 +872,7 @@ ALTER FUNCTION paperclip_fence.fenced_claude_oauth_user_secret_status(uuid, uuid
 ALTER FUNCTION paperclip_fence.fenced_create_managed_local_secret(uuid, uuid, text, text, jsonb, text, text, text, uuid, text) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.fenced_replace_agent_secret_bindings(uuid, uuid, boolean, jsonb, jsonb) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid, uuid, boolean, text, jsonb) OWNER TO paperclip_fence_owner;--> statement-breakpoint
-ALTER FUNCTION paperclip_fence.fenced_instance_censor_username_flag() OWNER TO paperclip_fence_owner;--> statement-breakpoint
+ALTER FUNCTION paperclip_fence.fenced_instance_censor_username_flag(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.fenced_clear_primary_agent(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.fenced_revoke_agent_api_keys(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
 ALTER FUNCTION paperclip_fence.fenced_delete_agent_api_keys(uuid, uuid) OWNER TO paperclip_fence_owner;--> statement-breakpoint
@@ -735,7 +893,7 @@ BEGIN
     'paperclip_fence.fenced_create_managed_local_secret(uuid,uuid,text,text,jsonb,text,text,text,uuid,text)',
     'paperclip_fence.fenced_replace_agent_secret_bindings(uuid,uuid,boolean,jsonb,jsonb)',
     'paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid,uuid,boolean,text,jsonb)',
-    'paperclip_fence.fenced_instance_censor_username_flag()',
+    'paperclip_fence.fenced_instance_censor_username_flag(uuid,uuid)',
     'paperclip_fence.fenced_clear_primary_agent(uuid,uuid)',
     'paperclip_fence.fenced_revoke_agent_api_keys(uuid,uuid)',
     'paperclip_fence.fenced_delete_agent_api_keys(uuid,uuid)',
@@ -754,7 +912,7 @@ GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_claude_oauth_user_secret_status
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_create_managed_local_secret(uuid, uuid, text, text, jsonb, text, text, text, uuid, text) TO paperclip_fenced;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_secret_bindings(uuid, uuid, boolean, jsonb, jsonb) TO paperclip_fenced;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_replace_agent_user_secret_declarations(uuid, uuid, boolean, text, jsonb) TO paperclip_fenced;--> statement-breakpoint
-GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_instance_censor_username_flag() TO paperclip_fenced;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_instance_censor_username_flag(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_clear_primary_agent(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_revoke_agent_api_keys(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint
 GRANT EXECUTE ON FUNCTION paperclip_fence.fenced_delete_agent_api_keys(uuid, uuid) TO paperclip_fenced;--> statement-breakpoint

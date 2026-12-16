@@ -16705,7 +16705,9 @@ export function issueRoutes(
           });
         };
         queue = await (steerFenceTarget
-          ? fencedTransaction(db, steerFenceTarget, async (tx) => runSteerTransaction(tx as unknown as IssueQueueTx))
+          ? fencedTransaction(db, steerFenceTarget, async (tx) => runSteerTransaction(tx as unknown as IssueQueueTx), {
+            serializeAgent: false,
+          })
           : db.transaction(async (tx) => runSteerTransaction(tx as unknown as IssueQueueTx)));
       } catch (error) {
         const uncertain =

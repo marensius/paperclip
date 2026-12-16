@@ -21,7 +21,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
-import { getSharedFencedParticipantPool } from "../fenced-participant-pool.js";
+import { acquireAgentSessionFenceLock, getSharedFencedParticipantPool } from "../fenced-participant-pool.js";
 
 export const GUARDED_SESSION_RESET_AGENT_ID = "b52dd0c8-3b5d-4979-813c-816b51203b3d";
 export const GUARDED_SESSION_RESET_ADAPTER_TYPE = "opencode_local";
@@ -396,6 +396,7 @@ export function createGuardedSessionResetService(
         await tx.execute(sql`set local statement_timeout = '30s'`);
 
         await assertFencedSession(tx);
+        await acquireAgentSessionFenceLock(tx as unknown as Db, input.companyId, input.agentId);
 
         const agent = await tx
           .select({

@@ -253,9 +253,13 @@ export async function fencedDetachAgentReports(db: Db, companyId: string, agentI
   `);
 }
 
-export async function fencedInstanceCensorUsernameFlag(db: Db): Promise<boolean> {
+export async function fencedInstanceCensorUsernameFlag(
+  db: Db,
+  companyId: string,
+  agentId: string,
+): Promise<boolean> {
   const rows = await db.execute(sql`
-    select paperclip_fence.fenced_instance_censor_username_flag() as enabled
+    select paperclip_fence.fenced_instance_censor_username_flag(${companyId}::uuid, ${agentId}::uuid) as enabled
   `);
   const row = firstRow<{ enabled: boolean }>(rows);
   return row?.enabled === true;
