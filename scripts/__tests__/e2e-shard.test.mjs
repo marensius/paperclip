@@ -30,11 +30,16 @@ function readTrustedPrWorkflow() {
   const caller = readFileSync(prCallerWorkflow, "utf8");
   assert.match(
     caller,
-    /^\s+uses: paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@(?:master|[0-9a-f]{40})\s*$/m,
-    "pr.yml must call the trusted workflow from CODEOWNERS-protected master or an immutable upstream commit SHA",
+    /^\s+uses: (?:\.\/\.github\/workflows\/pr-trusted\.yml|paperclipai\/paperclip\/\.github\/workflows\/pr-trusted\.yml@(?:master|[0-9a-f]{40}))\s*$/m,
+    "pr.yml must call the vendored trusted PR workflow or an immutable upstream commit SHA",
   );
-  // Validate proposed workflow changes locally; CI executes the pinned upstream revision.
-  return readFileSync(trustedPrWorkflow, "utf8");
+  const trustedWorkflow = readFileSync(trustedPrWorkflow, "utf8");
+  assert.match(
+    trustedWorkflow,
+    /^ {4}uses: (?:\.\/\.github\/workflows\/ci-routing\.yml|paperclipai\/paperclip\/\.github\/workflows\/ci-routing\.yml@(?:master|[0-9a-f]{40}))\s*$/m,
+    "pr-trusted.yml gate must call the vendored CI routing workflow or an immutable upstream commit SHA",
+  );
+  return trustedWorkflow;
 }
 
 function readWorkflowJobs(workflow) {
@@ -222,7 +227,7 @@ test("runner selection has reserved AWS capacity and executes metadata checks on
 test("the trusted PR workflow limits full CI to merge-relevant stack layers", () => {
   const workflow = readFileSync(trustedPrWorkflow, "utf8");
   const jobs = readWorkflowJobs(workflow);
-  assert.match(jobs.get("gate"), /uses: paperclipai\/paperclip\/\.github\/workflows\/ci-routing\.yml@master/);
+  assert.match(jobs.get("gate"), /^ {4}uses: \.\/\.github\/workflows\/ci-routing\.yml$/m);
   const gate = readWorkflowJobs(readFileSync(routingWorkflow, "utf8")).get("gate");
 
   assert.match(gate, /^ {6}full_ci: \$\{\{ steps\.scope\.outputs\.full_ci \}\}$/m);
