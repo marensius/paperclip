@@ -14,7 +14,6 @@ permissions:
 jobs:
   ci:
     if: github.event.action != 'labeled' || github.event.label.name == 'profile-ci'
-    # Pin the trusted upstream workflow to the upstream commit this fork is
-    # based on so floating @master changes cannot outrun the fork tree.
-    # Bump this SHA together with fork base syncs.
-    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@412914cfa78d5abefcc34d3eb8d4bb86e461caac
+    # Pin the trusted workflow to a reviewed immutable release commit in this
+    # repository; never float on a branch or download executable code at runtime.
+    uses: marensius/paperclip/.github/workflows/pr-trusted.yml@94b0939feba269b615413a1ec70ac79cff601706

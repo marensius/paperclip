@@ -349,6 +349,48 @@ test("workflow exporter runs trusted code and keeps keys out of the PR jobs", ()
   assert.match(exporter, /TRUSTED_PROFILE_SHA: \$\{\{ github\.sha \}\}/);
 });
 
+test("trusted PR CI pins an immutable workflow release and rejects mutable helper selection", () => {
+  const pr = readFileSync(new URL("../../workflows/pr.yml", import.meta.url), "utf8");
+  const trusted = readFileSync(new URL("../../workflows/pr-trusted.yml", import.meta.url), "utf8");
+  const routing = readFileSync(new URL("../../workflows/ci-routing.yml", import.meta.url), "utf8");
+  const authorize = readFileSync(new URL("../../../scripts/ci-profile/authorize.mjs", import.meta.url), "utf8");
+  const bindsImmutableRelease = ({ prSource, trustedSource, routingSource, authorizeSource }) => {
+    assert.match(prSource, /^\s+uses: marensius\/paperclip\/\.github\/workflows\/pr-trusted\.yml@[0-9a-f]{40}\s*$/m);
+    assert.match(trustedSource, /^\s+uses: marensius\/paperclip\/\.github\/workflows\/ci-routing\.yml@[0-9a-f]{40}\s*$/m);
+    assert.doesNotMatch(prSource, /@(?:master|main|refs\/heads\/)/);
+    assert.doesNotMatch(trustedSource, /ci-routing\.yml@(?:master|main|refs\/heads\/)/);
+    assert.doesNotMatch(routingSource, /git\/ref\/heads\/master/);
+    assert.doesNotMatch(routingSource, /contents\/scripts\/ci-profile\/authorize\.mjs/);
+    assert.match(routingSource, /TRUSTED_PROFILE_SHA="[0-9a-f]{40}"/);
+    const vendored = routingSource.match(/cat > "\$RUNNER_TEMP\/ci-profile-authorize\.mjs" <<'([A-Z_]+)'\n([\s\S]*?)\n {10}\1\n/);
+    assert.ok(vendored, "routing workflow must vendor the authorization helper inline");
+    const helper = vendored[2].split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+    assert.equal(helper, authorizeSource.trimEnd());
+  };
+  bindsImmutableRelease({
+    prSource: pr,
+    trustedSource: trusted,
+    routingSource: routing,
+    authorizeSource: authorize,
+  });
+  const mutableCases = [
+    { prSource: pr.replace(/pr-trusted\.yml@[0-9a-f]{40}/, "pr-trusted.yml@master") },
+    { trustedSource: trusted.replace(/ci-routing\.yml@[0-9a-f]{40}/, "ci-routing.yml@master") },
+    { routingSource: routing.replace(/export TRUSTED_PROFILE_SHA="[0-9a-f]{40}"/, 'export TRUSTED_PROFILE_SHA="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)"') },
+    { routingSource: routing.replace("CI_PROFILE_AUTHORIZE_EOF", "CI_PROFILE_AUTHORIZE_EOF\n          # mutated") },
+    { authorizeSource: authorize.replace("const repositoryId = 1170821064;", "const repositoryId = 1;") },
+  ];
+  for (const mutated of mutableCases) {
+    assert.throws(() => bindsImmutableRelease({
+      prSource: pr,
+      trustedSource: trusted,
+      routingSource: routing,
+      authorizeSource: authorize,
+      ...mutated,
+    }));
+  }
+});
+
 test("artifact parsing never extracts paths or executes files and rejects oversized records", () => {
   const directory = mkdtempSync(path.join(tmpdir(), "ci-artifact-test-"));
   const archive = path.join(directory, "artifact.zip");
