@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { getTableName, sql, type SQL } from "drizzle-orm";
-import { createDb, type Db } from "@paperclipai/db";
+import { adoptDatabaseClientIdentity, createDb, type Db } from "@paperclipai/db";
 
 export const FENCED_PARTICIPANT_SUPPORT = true;
 export const FENCED_PARTICIPANT_HEARTBEAT_SUPPORT = "paperclip.fenced-participant.v1";
@@ -93,6 +93,15 @@ export function createFencedParticipantPool(
       await client?.end?.({ timeout: 1 }).catch(() => undefined);
     },
   };
+}
+
+export async function verifyFencedParticipantPoolReady(pool: FencedParticipantPool): Promise<boolean> {
+  try {
+    const rows = await pool.db.execute<{ role: string }>(sql`select session_user::text as role`);
+    return rows[0]?.role === "paperclip_fenced";
+  } catch {
+    return false;
+  }
 }
 
 export function getSharedFencedParticipantPool(): FencedParticipantPool | null {
@@ -196,9 +205,11 @@ export async function lockAgentSessionFence(
     lifecycle_version: number | string;
     session_reset_epoch: number | string;
     session_write_guard: string;
+    terminated_at: Date | string | null;
   }>(sql`
     select id, company_id, status, lifecycle_state, lifecycle_version,
-           session_reset_epoch, session_write_guard
+           session_reset_epoch, session_write_guard,
+           case when lifecycle_state in ('terminated', 'rejected') then updated_at else null end as terminated_at
     from public.agents
     where id = ${agentId}::uuid and company_id = ${companyId}::uuid
     for update
@@ -219,7 +230,7 @@ export async function lockAgentSessionFence(
     lifecycleVersion: Number(row.lifecycle_version ?? 0),
     sessionResetEpoch: Number(row.session_reset_epoch ?? 0),
     sessionWriteGuard: row.session_write_guard,
-    terminatedAt: null,
+    terminatedAt: row.terminated_at ?? null,
     nonce,
   };
 }
@@ -266,6 +277,23 @@ async function setFenceTimeouts(tx: Db, options?: { lockTimeoutMs?: number; stat
   await tx.execute(sql`select set_config('statement_timeout', ${`${statementTimeoutMs}ms`}, true)`);
 }
 
+const legacySuperuserCache = new WeakMap<object, Promise<boolean>>();
+
+async function isLegacySuperuserDb(db: Db): Promise<boolean> {
+  const key = db as unknown as object;
+  let pending = legacySuperuserCache.get(key);
+  if (!pending) {
+    pending = db
+      .execute<{ superuser: boolean }>(sql`
+        select coalesce((select rolsuper from pg_roles where rolname = current_user), false) as superuser
+      `)
+      .then((rows) => rows[0]?.superuser === true)
+      .catch(() => false);
+    legacySuperuserCache.set(key, pending);
+  }
+  return pending;
+}
+
 export async function fencedTransaction<T>(
   db: Db,
   target: FenceTarget,
@@ -278,6 +306,16 @@ export async function fencedTransaction<T>(
 ): Promise<T> {
   const active = fenceContext.getStore();
   if (active?.tx && active.fence) {
+    const resolvedNested = await resolveFenceTarget(active.tx, target);
+    if (
+      resolvedNested.companyId !== active.fence.companyId
+      || resolvedNested.agentId !== active.fence.agentId
+    ) {
+      throw new FencedParticipantError(
+        "fenced_nested_target_mismatch",
+        "A nested fenced transaction requested a different company or agent than the active fence.",
+      );
+    }
     return fn(active.tx, active.fence);
   }
   const pool = getSharedFencedParticipantPool();
@@ -286,6 +324,12 @@ export async function fencedTransaction<T>(
       throw new FencedParticipantError(
         "fenced_pool_unconfigured",
         "PAPERCLIP_FENCED_DATABASE_URL is required for this fenced participant transaction.",
+      );
+    }
+    if (!(await isLegacySuperuserDb(db))) {
+      throw new FencedParticipantError(
+        "fenced_pool_unconfigured",
+        "PAPERCLIP_FENCED_DATABASE_URL is required for a non-superuser runtime; only the legacy superuser rollback path may run without it.",
       );
     }
     return db.transaction(async (transaction) => {
@@ -561,6 +605,7 @@ export function createFencedParticipantAwareDb(appDb: Db): Db {
       return typeof value === "function" ? value.bind(appDb) : value;
     },
   });
+  adoptDatabaseClientIdentity(proxy as unknown as Db, appDb);
   fencedAwareDbs.add(proxy as unknown as object);
   return proxy;
 }

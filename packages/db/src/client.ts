@@ -3,7 +3,7 @@ import { drizzle as drizzlePg } from "drizzle-orm/postgres-js";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
-import { installDatabaseWorkSignals } from "./work-signals.js";
+import { adoptDatabaseWorkSignals, installDatabaseWorkSignals } from "./work-signals.js";
 import * as schema from "./schema/index.js";
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
@@ -258,6 +258,23 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
 // work needs for progress writes. Keep connection configuration private to the
 // originating Db lifetime; callers receive neither URLs nor credentials.
 const dedicatedDbFactories = new WeakMap<object, () => Db>();
+const clientAliases = new WeakMap<object, object>();
+
+/**
+ * Register `facade` as a transparent identity over `owner` for the private
+ * client capabilities (work signals, dedicated connections, liveness pool).
+ * Required when a service wraps a root Db in a proxy while preserving its
+ * connection lifecycle identity.
+ */
+export function adoptDatabaseClientIdentity<T extends Db>(facade: T, owner: Db): T {
+  adoptDatabaseWorkSignals(facade, owner);
+  clientAliases.set(facade, owner);
+  const dedicated = dedicatedDbFactories.get(owner);
+  if (dedicated) dedicatedDbFactories.set(facade, dedicated);
+  const livenessFactory = livenessDbFactories.get(owner);
+  if (livenessFactory) livenessDbFactories.set(facade, livenessFactory);
+  return facade;
+}
 
 export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>): Promise<T> {
   const factory = dedicatedDbFactories.get(db);
@@ -278,19 +295,21 @@ const LIVENESS_POOL_MAX_CONNECTIONS = 2;
 /** The private liveness pool for a `createDb` client; other clients (test
  * doubles, transactions) are returned unchanged. */
 export function livenessDb(db: Db): Db {
-  const existing = livenessDbs.get(db);
+  const canonical = (clientAliases.get(db as unknown as object) as Db | undefined) ?? db;
+  const existing = livenessDbs.get(canonical);
   if (existing) return existing;
-  const factory = livenessDbFactories.get(db);
+  const factory = livenessDbFactories.get(canonical);
   if (!factory) return db;
   const created = factory();
-  livenessDbs.set(db, created);
+  livenessDbs.set(canonical, created);
   return created;
 }
 
 /** Ends the liveness pool if one was created. The ended pool stays cached, so
  * a late renewal fails like a query on the ended primary pool. */
 export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<void> {
-  await livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  const canonical = (clientAliases.get(db as unknown as object) as Db | undefined) ?? db;
+  await livenessDbs.get(canonical)?.$client.end({ timeout: timeoutSeconds });
 }
 
 export function createDb(url: string, options?: DatabaseClientOptions) {

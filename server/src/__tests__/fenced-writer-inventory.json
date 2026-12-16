@@ -69,13 +69,13 @@
     ]
   },
   "src/services/issue-tree-control.ts": {
-    "class": "wrapper_or_benign",
+    "class": "fenced",
     "ops": [
       "update:agent_wakeup_requests"
     ]
   },
   "src/services/agent-configuration.ts": {
-    "class": "fenced",
+    "class": "fenced_by_caller",
     "ops": [
       "delete:agent_task_sessions",
       "update:agent_runtime_state"
@@ -129,7 +129,7 @@
     ]
   },
   "src/services/execution-recovery-resolution.ts": {
-    "class": "wrapper_or_benign",
+    "class": "fenced",
     "ops": [
       "update:heartbeat_runs"
     ]
@@ -394,7 +394,7 @@
     ]
   },
   "src/services/native-runtime/native-restart-recovery.ts": {
-    "class": "wrapper_or_benign",
+    "class": "fenced",
     "ops": [
       "update:heartbeat_runs"
     ]

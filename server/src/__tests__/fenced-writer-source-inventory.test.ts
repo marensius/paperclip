@@ -54,6 +54,7 @@ function scanInventory() {
       cls = "fenced";
     } else if (
       key.endsWith("services/agent-deletion.ts")
+      || key.endsWith("services/agent-configuration.ts")
       || key.endsWith("services/execution-wait.ts")
       || key.endsWith("services/native-runtime/native-provider-capacity-retry.ts")
     ) {

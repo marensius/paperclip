@@ -52,6 +52,11 @@ BEGIN
     'secret_access_events',
     'user_secret_definitions',
     'user_secret_declarations',
+    'account',
+    'session',
+    'user',
+    'verification',
+    'adapter_auth_sessions',
     'agent_api_keys',
     'agent_identity_keys',
     'board_api_keys',
@@ -71,12 +76,16 @@ BEGIN
     'mcp_oauth_metadata_admissions',
     'mcp_oauth_requests',
     'mcp_oauth_tokens',
+    'mcp_oauth_grants',
+    'tool_oauth_states',
     'muse_agent_bindings',
     'muse_credentials',
     'tool_mcp_gateway_tokens',
     'tool_gateway_sessions',
     'tool_access_audit_events',
     'routine_webhook_test_receipts',
+    'browser_use_sessions',
+    'plugin_webhook_deliveries',
     'dot_agent_bindings',
     'grok_bot_dispatches',
     'plugin_config',
@@ -94,8 +103,22 @@ BEGIN
   END LOOP;
 END $$;--> statement-breakpoint
 
+-- S5 atomic agent-configuration transaction syncs secret binding metadata and
+-- encrypted secret versions through the same fenced transaction. These are the
+-- config-path metadata/ciphertext tables only; credential-hash/token/private
+-- key tables stay denied above.
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+  public.company_secrets,
+  public.company_secret_versions,
+  public.company_secret_bindings,
+  public.user_secret_definitions,
+  public.user_secret_declarations,
+  public.secret_access_events
+TO paperclip_fenced;--> statement-breakpoint
+
 -- Inventory bookkeeping tables written inside a fenced participant transaction.
 GRANT INSERT ON public.heartbeat_run_events TO paperclip_fenced;--> statement-breakpoint
+GRANT USAGE, SELECT ON SEQUENCE public.heartbeat_run_events_id_seq TO paperclip_fenced;--> statement-breakpoint
 GRANT INSERT, UPDATE ON public.issue_recovery_actions TO paperclip_fenced;--> statement-breakpoint
 GRANT INSERT, UPDATE ON public.issue_comments TO paperclip_fenced;--> statement-breakpoint
 GRANT INSERT, UPDATE ON public.issue_thread_interactions TO paperclip_fenced;--> statement-breakpoint
@@ -138,14 +161,26 @@ GRANT UPDATE (
   updated_at
 ) ON public.issues TO paperclip_fenced;--> statement-breakpoint
 
--- Agent bookkeeping updated by admission/claim/deletion transactions. The
--- 0375 guard columns (session_write_guard, session_reset_epoch) stay outside
--- this list: only the fence/cutover functions may change those.
-GRANT UPDATE (
-  last_heartbeat_at,
-  updated_at,
-  reports_to
-) ON public.agents TO paperclip_fenced;--> statement-breakpoint
+-- Agent bookkeeping and lifecycle configuration updated inside fenced
+-- transactions. The 0375 guard columns (session_write_guard,
+-- session_reset_epoch) stay outside this list: only the fence/cutover
+-- functions may change those.
+DO $$
+DECLARE
+  v_col text;
+BEGIN
+  FOR v_col IN
+    SELECT column_name::text AS column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'agents'
+      AND column_name NOT IN ('session_write_guard', 'session_reset_epoch')
+  LOOP
+    EXECUTE format('GRANT UPDATE (%I) ON public.agents TO paperclip_fenced', v_col);
+  END LOOP;
+END $$;--> statement-breakpoint
+GRANT INSERT ON public.agent_config_revisions TO paperclip_fenced;--> statement-breakpoint
+GRANT INSERT ON public.resource_lifecycle_events TO paperclip_fenced;--> statement-breakpoint
+GRANT UPDATE (revoked_at) ON public.agent_api_keys TO paperclip_fenced;--> statement-breakpoint
 
 -- Run-dispatch accounting transactions lock the company row before run locks.
 GRANT UPDATE (id) ON public.companies TO paperclip_fenced;
@@ -174,9 +209,13 @@ GRANT SELECT, INSERT, UPDATE ON public.application_instances TO paperclip_app;--
 REVOKE ALL ON SCHEMA paperclip_fence FROM PUBLIC, paperclip_app;--> statement-breakpoint
 REVOKE ALL ON ALL TABLES IN SCHEMA paperclip_fence FROM PUBLIC, paperclip_app;--> statement-breakpoint
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA paperclip_fence FROM PUBLIC, paperclip_app;--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION paperclip_fence.result_is_expired(timestamptz, timestamptz) TO paperclip_fenced;--> statement-breakpoint
 
--- Preserve 0375 protected-table ACLs exactly (DML for the observe phase,
+-- Preserve 0375 protected-table ACLs (DML for the observe phase; the 0375
 -- triggers enforce the capability boundary after enforcement; no TRUNCATE).
+-- Privilege-layer queue/acl split (§4.9.2a) remains a documented follow-up
+-- requiring board/security review; this migration preserves the applied 0375
+-- grants rather than half-converting all existing writers.
 REVOKE ALL ON public.agent_task_sessions, public.agent_runtime_state,
   public.heartbeat_runs, public.agent_wakeup_requests FROM paperclip_app;--> statement-breakpoint
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_task_sessions TO paperclip_app;--> statement-breakpoint

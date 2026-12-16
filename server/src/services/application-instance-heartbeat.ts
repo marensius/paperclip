@@ -4,7 +4,7 @@ import { sql } from "drizzle-orm";
 import { applicationInstances, type Db } from "@paperclipai/db";
 import { readBuildCommit, parseBuildCommit } from "../build-commit.js";
 import { logger } from "../middleware/logger.js";
-import { FENCED_PARTICIPANT_SUPPORT } from "./fenced-participant-pool.js";
+import { FENCED_PARTICIPANT_SUPPORT, getSharedFencedParticipantPool } from "./fenced-participant-pool.js";
 
 export const APPLICATION_INSTANCE_HEARTBEAT_INTERVAL_MS = 10_000;
 export const APPLICATION_INSTANCE_HEARTBEAT_MAX_INTERVAL_MS = 20_000;
@@ -79,7 +79,9 @@ export async function writeApplicationInstanceHeartbeat(
     buildCommit,
     startedAt: input.startedAt,
     lastSeenAt: now,
-    fenceSupport: (input.fenceSupport ?? FENCED_PARTICIPANT_SUPPORT) === true && FENCED_PARTICIPANT_SUPPORT === true,
+    fenceSupport: (input.fenceSupport ?? true) === true
+      && FENCED_PARTICIPANT_SUPPORT === true
+      && getSharedFencedParticipantPool() !== null,
   });
   await db
     .insert(applicationInstances)

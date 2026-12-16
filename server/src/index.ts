@@ -1,4 +1,4 @@
-import { configureSharedFencedParticipantPool, createFencedParticipantPool, ensureFencedParticipantAwareDb } from "./services/fenced-participant-pool.js";
+import { configureSharedFencedParticipantPool, createFencedParticipantPool, ensureFencedParticipantAwareDb, verifyFencedParticipantPoolReady } from "./services/fenced-participant-pool.js";
 import { startApplicationInstanceHeartbeat } from "./services/application-instance-heartbeat.js";
 import { resolveMigrationConnectionString } from "./services/database-migration-role.js";
 import { installStdoutEpipeGuard } from "./stdout-epipe-guard.js";
@@ -690,7 +690,14 @@ async function startServerWithDatabaseTeardown(
   startupDatabase.close = closeDatabaseClients;
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
   const configuredFencedParticipantPool = createFencedParticipantPool();
-  if (configuredFencedParticipantPool) configureSharedFencedParticipantPool(configuredFencedParticipantPool);
+  let fencedParticipantPoolReady = false;
+  if (configuredFencedParticipantPool) {
+    configureSharedFencedParticipantPool(configuredFencedParticipantPool);
+    fencedParticipantPoolReady = await verifyFencedParticipantPoolReady(configuredFencedParticipantPool);
+    if (!fencedParticipantPoolReady) {
+      logger.error("Configured PAPERCLIP_FENCED_DATABASE_URL did not authenticate as paperclip_fenced; fence_support remains false");
+    }
+  }
   db = ensureFencedParticipantAwareDb(db);
   
   // A claimed warm-pool stack may restart while its provider environment still
@@ -2019,6 +2026,7 @@ async function startServerWithDatabaseTeardown(
   try {
     applicationInstanceHeartbeat = startApplicationInstanceHeartbeat(db, {
       instanceId: process.env.PAPERCLIP_INSTANCE_ID?.trim() || process.env.HOSTNAME?.trim() || undefined,
+      fenceSupport: fencedParticipantPoolReady,
     });
   } catch (err) {
     logger.error({ err }, "application instance heartbeat is not running; version convergence will fail closed");

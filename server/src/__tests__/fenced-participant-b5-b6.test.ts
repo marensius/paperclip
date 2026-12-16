@@ -9,8 +9,12 @@ import {
   applicationInstances,
   companies,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
+  subscribeDatabaseWork,
+  withDedicatedDbConnection,
+  livenessDb,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -31,6 +35,7 @@ import {
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { deleteCompany } from "../services/company-deletion.js";
 import { HttpError } from "../errors.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -69,6 +74,7 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await adminDb.execute(sql`update agents set session_write_guard = 'observe'`);
     await adminDb.delete(agentTaskSessions);
     await adminDb.execute(sql`update heartbeat_runs set retry_of_run_id = null`);
+    await adminDb.delete(heartbeatRunEvents);
     await adminDb.delete(heartbeatRuns);
     await adminDb.delete(agentWakeupRequests);
     await adminDb.delete(agentRuntimeState);
@@ -237,16 +243,33 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     const credentialTables = await adminDb.execute<{ table_name: string; can_select: boolean }>(sql`
       select t.table_name, has_table_privilege('paperclip_fenced', format('public.%I', t.table_name), 'SELECT') as can_select
       from (values
+        ('account'),
+        ('session'),
+        ('user'),
+        ('verification'),
+        ('adapter_auth_sessions'),
         ('agent_api_keys'),
         ('agent_identity_keys'),
         ('board_api_keys'),
         ('mcp_oauth_tokens'),
+        ('mcp_oauth_grants'),
+        ('tool_oauth_states'),
         ('muse_credentials'),
         ('tool_mcp_gateway_tokens'),
         ('tool_gateway_sessions')
       ) as t(table_name)
     `);
     expect(credentialTables.every((row) => row.can_select === false)).toBe(true);
+    const { companyId, agentId } = await seedAgent();
+    const runId = randomUUID();
+    await adminDb.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "queued" });
+    const { appendHeartbeatRunEvent } = await import("../services/heartbeat-run-events.js");
+    const appended = await appendHeartbeatRunEvent(runtimeDb, {
+      companyId, runId, agentId, eventType: "lifecycle", message: "sequence grant proof",
+    });
+    expect(appended?.row.id).toBeGreaterThan(0);
+    await adminDb.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    await adminDb.delete(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
   });
 
   it("skips stale-epoch session writes and runtime pointer updates under the fence", async () => {
@@ -456,6 +479,11 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
       .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))
       .rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(appDb.insert(heartbeatRuns).values({ companyId, agentId, status: "queued" }))
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
+    // Benign bookkeeping UPDATE remains available on paperclip_app.
+    const benign = await appDb.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, runId)).returning({ id: heartbeatRuns.id });
+    expect(benign).toHaveLength(1);
 
     // A capability from transaction A is inert in transaction B even when its GUC is replayed.
     const committedNonce = await fencedDb.transaction(async (tx) => {
@@ -572,6 +600,57 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
       status: 409,
       details: { code: "company_deletion_blocked_by_enforced_fence" },
     });
+  });
+
+  it("preserves database work-signal and dedicated/liveness client identity across the fenced wrapper", async () => {
+    const unsubscribe = subscribeDatabaseWork(runtimeDb, "fenced.wrapper.identity", () => {});
+    unsubscribe();
+    const dedicated = await withDedicatedDbConnection(runtimeDb, (connection) =>
+      connection.execute<{ one: number }>(sql`select 1 as one`));
+    expect(dedicated[0]?.one).toBe(1);
+    expect(livenessDb(runtimeDb)).toBe(livenessDb(appDb));
+    const { createDeliveryWorkCoordinator } = await import("../services/delivery-work-coordinator.js");
+    const coordinator = createDeliveryWorkCoordinator({ owner: runtimeDb, canRun: () => false, onError: () => {} });
+    coordinator.register("fenced.wrapper.test", { retryMs: 60_000, run: async () => {}, hasPending: () => false });
+    await coordinator.stop();
+  });
+
+  it("fails closed for protected writes inside a generic transaction and fences multi-agent tree wake cancellation per agent", async () => {
+    const { companyId, agentId } = await seedAgent();
+    const secondAgentId = randomUUID();
+    await adminDb.insert(agents).values({
+      id: secondAgentId,
+      companyId,
+      name: "Second fenced agent",
+      adapterType: "opencode_local",
+      status: "idle",
+      lifecycleState: "ready",
+      lifecycleVersion: 1,
+    });
+    const rootIssueId = randomUUID();
+    await adminDb.insert(issues).values({
+      id: rootIssueId, companyId, title: "Tree root", identifier: `R-${rootIssueId.slice(0, 4)}`,
+    });
+    await adminDb.insert(agentWakeupRequests).values([agentId, secondAgentId].map((ownerId) => ({
+      id: randomUUID(),
+      companyId,
+      agentId: ownerId,
+      source: "automation",
+      status: "queued",
+      payload: { issueId: rootIssueId },
+    })));
+    const runId = randomUUID();
+    await adminDb.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "queued" });
+    await adminDb.execute(sql`update agents set session_write_guard = 'enforced' where id = ${agentId}`);
+
+    await expect(runtimeDb.transaction(async (tx) => {
+      await tx.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+
+    const cancelled = await issueTreeControlService(runtimeDb).cancelUnclaimedWakeupsForTree(companyId, rootIssueId, "tree paused");
+    expect(cancelled.map((row) => row.agentId).sort()).toEqual([agentId, secondAgentId].sort());
+    const remaining = await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(remaining.every((row) => row.status === "cancelled")).toBe(true);
   });
 
   it("clears sessions after an execution configuration change through the fenced pool", async () => {

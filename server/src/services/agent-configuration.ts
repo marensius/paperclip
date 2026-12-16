@@ -11,7 +11,6 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
-import { fencedTransaction } from "./fenced-participant-pool.js";
 
 export async function prepareAgentConfiguration(db: Db, existing: AgentConfigurationRecord, data: AgentConfigurationPatch, options?: UpdateAgentOptions): Promise<AgentConfigurationPatch> {
   const id = existing.id;
@@ -143,8 +142,8 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
 
 export function agentConfigurationChangesExecution(
-  existing: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig">,
-  updated: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig">,
+  existing: { adapterType: string; adapterConfig: unknown },
+  updated: { adapterType: string; adapterConfig: unknown },
 ): boolean {
   const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
   const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
@@ -155,29 +154,26 @@ export function agentConfigurationChangesExecution(
 }
 
 /**
- * S5: execution-configuration changes clear agent session/runtime state under
- * the agent fence. This runs after the configuration transaction commits so
- * the fenced role never needs secret/binding table privileges.
+ * S5: execution-configuration changes clear agent session/runtime state inside
+ * the caller's fenced configuration transaction (no second commit).
  */
 export async function clearAgentExecutionStateForConfiguration(
-  db: Db,
-  existing: Pick<AgentConfigurationRecord, "id" | "companyId" | "adapterType" | "adapterConfig">,
-  updated: Pick<AgentConfigurationRecord, "id" | "companyId" | "adapterType" | "adapterConfig" | "sessionResetEpoch" | "sessionWriteGuard">,
+  tx: Db,
+  existing: { id: string; companyId: string; adapterType: string; adapterConfig: unknown },
+  updated: { id: string; companyId: string; adapterType: string; adapterConfig: unknown },
 ): Promise<void> {
   if (!agentConfigurationChangesExecution(existing, updated)) return;
-  await fencedTransaction(db, { companyId: existing.companyId, agentId: existing.id }, async (tx) => {
-    await tx.delete(agentTaskSessions).where(and(
-      eq(agentTaskSessions.companyId, existing.companyId),
-      eq(agentTaskSessions.agentId, existing.id),
-    ));
-    await tx.update(agentRuntimeState).set({
-      adapterType: updated.adapterType,
-      sessionId: null,
-      stateJson: {},
-      updatedAt: new Date(),
-    }).where(and(
-      eq(agentRuntimeState.companyId, existing.companyId),
-      eq(agentRuntimeState.agentId, existing.id),
-    ));
-  });
+  await tx.delete(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, existing.companyId),
+    eq(agentTaskSessions.agentId, existing.id),
+  ));
+  await tx.update(agentRuntimeState).set({
+    adapterType: updated.adapterType,
+    sessionId: null,
+    stateJson: {},
+    updatedAt: new Date(),
+  }).where(and(
+    eq(agentRuntimeState.companyId, existing.companyId),
+    eq(agentRuntimeState.agentId, existing.id),
+  ));
 }

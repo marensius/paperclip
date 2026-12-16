@@ -24,6 +24,7 @@ import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { isNewTerminalRunFailure, reportRunFailure } from "../run-failure-report.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { nativeRestartInterruptedTurnId, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
+import { fencedTransaction } from "../fenced-participant-pool.js";
 
 export type NativeControllerIdentity = {
   bootId: string;
@@ -518,7 +519,7 @@ export async function claimNativeRestartRecoveries(input: {
     // transitions the run into "failed". Read after the transaction
     // commits, so a rolled-back write never reports a false failure.
     let terminalRunToReport: typeof heartbeatRuns.$inferSelect | null = null;
-    const disposition = await input.db.transaction(async (tx) => {
+    const disposition = await fencedTransaction(input.db, { runId: candidate.runId }, async (tx) => {
       await tx.execute(
         sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
       );

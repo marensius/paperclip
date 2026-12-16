@@ -2,11 +2,12 @@ import { fencedTransaction } from "./fenced-participant-pool.js";
 import { and, eq, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, activityLog,
   budgetReservations, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
-  caseHandoffs, principalPermissionGrants, type Db } from "@paperclipai/db";
+  caseHandoffs, principalPermissionGrants, agentSessionFenceCutovers, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 
-export async function deleteAgentDependencies(tx: Db, companyId: string, id: string) {
+/** S6 preflight refusals; must run before any irreversible fenced delete. */
+export async function assertAgentPurgePreflight(tx: Db, companyId: string, id: string) {
   const [retainedHandoff] = await tx.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
     eq(caseHandoffs.companyId, companyId), or(eq(caseHandoffs.fromAgentId, id), eq(caseHandoffs.toAgentId, id)),
   )).limit(1);
@@ -27,6 +28,10 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   if (classifierHold) throw conflict("Wait for active prompt injection checks or resolve their unknown charges in Costs before deleting this agent", {
     code: "agent_prompt_injection_accounting_pending",
   });
+}
+
+export async function deleteAgentDependencies(tx: Db, companyId: string, id: string) {
+  await assertAgentPurgePreflight(tx, companyId, id);
   await issueThreadInteractionService(tx).cancelPendingForDeletedAddressee(companyId, id);
   await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id));
   await tx
@@ -62,6 +67,20 @@ export async function deleteAgentProtectedDependenciesFenced(
   agentId: string,
 ): Promise<void> {
   await fencedTransaction(db, { companyId, agentId }, async (tx) => {
+    const [pendingCutover] = await tx
+      .select({ state: agentSessionFenceCutovers.state })
+      .from(agentSessionFenceCutovers)
+      .where(and(
+        eq(agentSessionFenceCutovers.companyId, companyId),
+        eq(agentSessionFenceCutovers.agentId, agentId),
+        eq(agentSessionFenceCutovers.state, "draining"),
+      ))
+      .limit(1);
+    if (pendingCutover) {
+      throw conflict("An agent session fence cutover is in progress. Finish or cancel it before deleting this agent", {
+        code: "agent_session_reset_in_progress",
+      });
+    }
     await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, agentId));
     await tx.delete(activityLog).where(or(
       eq(activityLog.agentId, agentId),

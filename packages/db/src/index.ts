@@ -1,5 +1,6 @@
 export {
   createDb,
+  adoptDatabaseClientIdentity,
   withDedicatedDbConnection,
   livenessDb,
   closeLivenessDb,
