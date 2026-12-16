@@ -218,6 +218,7 @@ BEGIN
     'cli_auth_challenges',
     'chat_identity_links',
     'chat_github_registrations',
+    'chat_endpoint_leases',
     'chat_teams_file_transfers',
     'chat_voice_inbound_calls',
     'chat_voice_sessions',
@@ -380,7 +381,8 @@ GRANT SELECT, INSERT ON public.resource_lifecycle_events TO paperclip_fence_owne
 GRANT USAGE, SELECT ON SEQUENCE public.resource_lifecycle_events_id_seq TO paperclip_fence_owner;--> statement-breakpoint
 GRANT SELECT, UPDATE ON public.user_company_preferences TO paperclip_fence_owner;--> statement-breakpoint
 GRANT SELECT ON public.instance_settings, public.tool_connections, public.connection_grants,
-  public.chat_conversations, public.chat_endpoints, public.work_assessments TO paperclip_fence_owner;--> statement-breakpoint
+  public.chat_conversations, public.chat_endpoints, public.work_assessments,
+  public.issues, public.heartbeat_runs, public.issue_thread_interactions TO paperclip_fence_owner;--> statement-breakpoint
 GRANT SELECT, UPDATE ON public.connection_intent_deliveries TO paperclip_fence_owner;--> statement-breakpoint
 GRANT UPDATE (reports_to) ON public.agents TO paperclip_fence_owner;--> statement-breakpoint
 
@@ -906,11 +908,24 @@ BEGIN
     'connectionEnabled', tc.enabled
   ) INTO v_result
   FROM public.chat_conversations c
+  JOIN public.issues i
+    ON i.company_id = c.company_id AND i.id = c.issue_id
   LEFT JOIN public.chat_endpoints e
     ON e.company_id = p_company_id AND e.id = c.endpoint_id
   LEFT JOIN public.tool_connections tc
     ON tc.company_id = p_company_id AND tc.id = e.connection_id
   WHERE c.company_id = p_company_id AND c.issue_id = p_issue_id
+    AND (
+      i.assignee_agent_id = p_agent_id
+      OR i.conversation_agent_id = p_agent_id
+      OR EXISTS (
+        SELECT 1 FROM public.heartbeat_runs h
+        WHERE h.company_id = p_company_id
+          AND h.issue_id = p_issue_id
+          AND h.agent_id = p_agent_id
+          AND h.id IN (i.execution_run_id, i.checkout_run_id)
+      )
+    )
   LIMIT 1;
   RETURN v_result;
 END $$;--> statement-breakpoint
@@ -935,10 +950,16 @@ BEGIN
     'supersedesAssessmentId', w.supersedes_assessment_id
   ) INTO v_result
   FROM public.work_assessments w
+  JOIN public.heartbeat_runs h
+    ON h.company_id = w.company_id
+   AND h.issue_id = w.issue_id
+   AND h.id = w.run_id
   WHERE w.id = p_assessment_id
     AND w.company_id = p_company_id
     AND w.issue_id = p_issue_id
-    AND (p_run_id IS NULL OR w.run_id = p_run_id)
+    AND p_run_id IS NOT NULL
+    AND w.run_id = p_run_id
+    AND h.agent_id = p_agent_id
   LIMIT 1;
   RETURN v_result;
 END $$;--> statement-breakpoint
@@ -957,9 +978,30 @@ DECLARE
   v_count integer;
 BEGIN
   PERFORM paperclip_fence.require_active_agent_fence(p_company_id, p_agent_id);
-  UPDATE public.connection_intent_deliveries
+  UPDATE public.connection_intent_deliveries d
   SET delivered_at = NULL, next_attempt_at = p_now
-  WHERE company_id = p_company_id AND interaction_id = p_interaction_id;
+  WHERE d.company_id = p_company_id
+    AND d.interaction_id = p_interaction_id
+    AND EXISTS (
+      SELECT 1
+      FROM public.issue_thread_interactions it
+      JOIN public.issues i
+        ON i.company_id = it.company_id AND i.id = it.issue_id
+      WHERE it.id = d.interaction_id
+        AND it.company_id = p_company_id
+        AND it.kind = 'connection_intent'
+        AND (
+          i.assignee_agent_id = p_agent_id
+          OR i.conversation_agent_id = p_agent_id
+          OR EXISTS (
+            SELECT 1 FROM public.heartbeat_runs h
+            WHERE h.company_id = p_company_id
+              AND h.issue_id = i.id
+              AND h.agent_id = p_agent_id
+              AND h.id IN (i.execution_run_id, i.checkout_run_id)
+          )
+        )
+    );
   GET DIAGNOSTICS v_count = ROW_COUNT;
   RETURN v_count;
 END $$;--> statement-breakpoint
@@ -1103,9 +1145,11 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO paperclip_app;--> state
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO paperclip_app;--> statement-breakpoint
 REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM PUBLIC, paperclip_app;--> statement-breakpoint
 
--- Defense in depth: keep secret, credential, authentication, plugin-private,
--- and control-plane stores unreadable/unwritable even if an earlier grant
--- existed.
+-- Defense in depth: these runtime-owned authentication, secret, integration,
+-- plugin and lease tables are never PUBLIC-readable. They are explicitly
+-- granted to paperclip_app below (the server runtime still queries them in its
+-- normal non-fenced paths), while paperclip_fenced remains denied by the
+-- fenced role boundary above.
 DO $$
 DECLARE
   v_table text;
@@ -1124,10 +1168,42 @@ BEGIN
     'user_secret_declarations', 'user_secret_definitions', 'verification'
   ] LOOP
     IF to_regclass(format('public.%I', v_table)) IS NOT NULL THEN
-      EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, paperclip_app', v_table);
+      EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC', v_table);
     END IF;
   END LOOP;
 END $$;--> statement-breakpoint
+
+-- B4 runtime subsystem grants. These tables are owned by application features
+-- that the normal (non-fenced) paperclip_app server serves directly: Better
+-- Auth login/session resolution, company/user secret management, plugin
+-- state/jobs/config/logs/webhooks, connection/MCP/OAuth credential flows, and
+-- chat endpoint leases. Each table is listed explicitly with the minimum verbs
+-- its runtime paths use; paperclip_app still has no DDL/ownership/TRUNCATE and
+-- paperclip_fenced has no grant on these tables.
+DO $$
+DECLARE
+  v_table text;
+BEGIN
+  FOREACH v_table IN ARRAY ARRAY[
+    'account', 'adapter_auth_sessions', 'agent_api_keys', 'agent_identity_keys', 'board_api_keys',
+    'browser_use_sessions', 'chat_endpoint_leases', 'chat_github_registrations', 'chat_identity_links', 'chat_teams_file_transfers',
+    'chat_voice_inbound_calls', 'chat_voice_sessions', 'cli_auth_challenges', 'company_secret_bindings', 'company_secret_proposals',
+    'company_secret_provider_configs', 'company_secret_versions', 'company_secrets', 'connection_grant_delegations', 'connection_grant_members',
+    'connection_grants', 'connection_token_issuances', 'dot_agent_bindings', 'external_objects', 'grok_bot_dispatches',
+    'invites', 'join_requests', 'mcp_file_tickets', 'mcp_oauth_clients', 'mcp_oauth_device_requests',
+    'mcp_oauth_grants', 'mcp_oauth_metadata_admissions', 'mcp_oauth_requests', 'mcp_oauth_tokens', 'muse_agent_bindings',
+    'muse_credentials', 'plugin_config', 'plugin_entities', 'plugin_jobs', 'plugin_state',
+    'plugin_webhook_deliveries', 'session', 'tool_access_audit_events', 'tool_gateway_sessions', 'tool_mcp_gateway_tokens',
+    'tool_oauth_states', 'user', 'user_secret_declarations', 'user_secret_definitions', 'verification'
+  ] LOOP
+    IF to_regclass(format('public.%I', v_table)) IS NOT NULL THEN
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO paperclip_app', v_table);
+    END IF;
+  END LOOP;
+END $$;--> statement-breakpoint
+GRANT SELECT, INSERT, DELETE ON public.plugin_logs TO paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT ON public.secret_access_events TO paperclip_app;--> statement-breakpoint
+GRANT SELECT, INSERT ON public.routine_webhook_test_receipts TO paperclip_app;--> statement-breakpoint
 REVOKE ALL ON public.agent_session_fence_cutovers, public.agent_session_reset_requests,
   public.agent_session_reset_request_tombstones FROM PUBLIC, paperclip_app;--> statement-breakpoint
 REVOKE ALL ON public.application_instances FROM paperclip_app;--> statement-breakpoint
@@ -1149,10 +1225,13 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_runtime_state TO paperclip_
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.heartbeat_runs TO paperclip_app;--> statement-breakpoint
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.agent_wakeup_requests TO paperclip_app;--> statement-breakpoint
 
--- Preserve the 0375 guard columns on agents: app may insert/update normal
--- columns but never session_write_guard or session_reset_epoch.
+-- Preserve the 0375 guard columns on agents: app may update normal columns
+-- but never session_write_guard or session_reset_epoch. INSERT stays allowed
+-- because Drizzle includes default-valued columns (including the guard
+-- columns) explicitly in INSERT statements, and 0375's guard boundary is the
+-- UPDATE denial plus the row trigger.
 REVOKE UPDATE ON public.agents FROM paperclip_app;--> statement-breakpoint
-REVOKE INSERT ON public.agents FROM paperclip_app;--> statement-breakpoint
+GRANT INSERT ON public.agents TO paperclip_app;--> statement-breakpoint
 DO $$
 DECLARE
   v_col text;
@@ -1164,6 +1243,5 @@ BEGIN
       AND column_name NOT IN ('session_write_guard', 'session_reset_epoch')
   LOOP
     EXECUTE format('GRANT UPDATE (%I) ON public.agents TO paperclip_app', v_col);
-    EXECUTE format('GRANT INSERT (%I) ON public.agents TO paperclip_app', v_col);
   END LOOP;
 END $$;--> statement-breakpoint

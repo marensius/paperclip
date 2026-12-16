@@ -1111,7 +1111,7 @@ async function materializeDecisionEffect(input: {
           activeFence.fence.agentId,
           input.issue.id,
           lineage.currentAssessmentId,
-          null,
+          input.runId,
         );
       } else {
         assessment = await input.tx

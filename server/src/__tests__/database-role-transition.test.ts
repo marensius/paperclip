@@ -1,16 +1,38 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
+  agents,
+  authAccounts,
+  chatEndpoints,
+  companies,
   createDb,
+  environments,
   inspectDatabaseRole,
   inspectMigrations,
+  pluginConfig,
+  pluginJobs,
+  plugins,
+  toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveMigrationConnectionString } from "../services/database-migration-role.js";
+import { createBetterAuthHandler, createBetterAuthInstance } from "../auth/better-auth.js";
+import type { Config } from "../config.js";
+import { secretService } from "../services/secrets.js";
+import { createDbAdapterAuthSessionStore } from "../services/device-login-service.js";
+import { pluginStateStore } from "../services/plugin-state-store.js";
+import { pluginJobStore } from "../services/plugin-job-store.js";
+import { withSlackBoardLease } from "../services/slack-board-lease.js";
 
 const postgresSupport = await getEmbeddedPostgresTestSupport();
 const describePostgres = postgresSupport.supported ? describe : describe.skip;
@@ -135,23 +157,35 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
       name_update: true,
       guard_update: false,
       epoch_update: false,
-      guard_insert: false,
+      guard_insert: true,
       cutover_select: false,
       fence_usage: false,
       issues_update: true,
       issues_delete: true,
     });
-    const deniedRuntimeTables = await ownerDb.execute<{ table_name: string; can_select: boolean; can_delete: boolean }>(sql`
+    const runtimeTables = await ownerDb.execute<{
+      table_name: string;
+      app_can_dml: boolean;
+      app_can_truncate: boolean;
+      fenced_can_select: boolean;
+      public_can_select: boolean;
+    }>(sql`
       select t.table_name,
-        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'SELECT') as can_select,
-        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'DELETE') as can_delete
+        (has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'SELECT')
+          and has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'INSERT')
+          and has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'UPDATE')
+          and has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'DELETE')) as app_can_dml,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'TRUNCATE') as app_can_truncate,
+        has_table_privilege('paperclip_fenced', format('public.%I', t.table_name), 'SELECT') as fenced_can_select,
+        has_table_privilege('public', format('public.%I', t.table_name), 'SELECT') as public_can_select
       from (values
         ('company_secrets'),
         ('company_secret_versions'),
         ('company_secret_bindings'),
+        ('company_secret_proposals'),
+        ('company_secret_provider_configs'),
         ('user_secret_definitions'),
         ('user_secret_declarations'),
-        ('secret_access_events'),
         ('agent_api_keys'),
         ('agent_identity_keys'),
         ('board_api_keys'),
@@ -160,6 +194,15 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
         ('user'),
         ('verification'),
         ('adapter_auth_sessions'),
+        ('invites'),
+        ('join_requests'),
+        ('chat_endpoint_leases'),
+        ('plugin_state'),
+        ('plugin_jobs'),
+        ('plugin_config'),
+        ('plugin_entities'),
+        ('plugin_webhook_deliveries'),
+        ('connection_grants'),
         ('mcp_oauth_tokens'),
         ('tool_oauth_states'),
         ('tool_mcp_gateway_tokens'),
@@ -167,11 +210,27 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
         ('browser_use_sessions')
       ) as t(table_name)
     `);
-    expect(deniedRuntimeTables.every((row) => row.can_select === false && row.can_delete === false)).toBe(true);
-    for (const table of ["company_secrets", "company_secret_versions", "account", "session", "agent_api_keys"]) {
-      await expect(appDb.execute(sql.raw(`select * from public.${table} limit 1`)))
-        .rejects.toMatchObject({ cause: { code: "42501" } });
-    }
+    expect(runtimeTables.filter((row) => !(row.app_can_dml && !row.app_can_truncate && !row.fenced_can_select && !row.public_can_select))).toEqual([]);
+    const narrow = await ownerDb.execute<{
+      events_update: boolean;
+      events_delete: boolean;
+      logs_update: boolean;
+      logs_delete: boolean;
+    }>(sql`
+      select
+        has_table_privilege('paperclip_app', 'public.secret_access_events', 'UPDATE') as events_update,
+        has_table_privilege('paperclip_app', 'public.secret_access_events', 'DELETE') as events_delete,
+        has_table_privilege('paperclip_app', 'public.plugin_logs', 'UPDATE') as logs_update,
+        has_table_privilege('paperclip_app', 'public.plugin_logs', 'DELETE') as logs_delete
+    `);
+    expect(narrow[0]).toEqual({
+      events_update: false,
+      events_delete: false,
+      logs_update: false,
+      logs_delete: true,
+    });
+    await expect(appDb.execute(sql`select * from public.company_secrets limit 1`)).resolves.toBeDefined();
+    await expect(appDb.execute(sql`select * from public.account limit 1`)).resolves.toBeDefined();
     const allowedRuntimeTables = await ownerDb.execute<{ table_name: string; can_dml: boolean }>(sql`
       select t.table_name,
         (has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'SELECT')
@@ -204,8 +263,195 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
       update public.agents set session_write_guard = 'enforced' where id = ${agentId}::uuid
     `)).rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(appDb.execute(sql`
-      insert into public.agents (id, company_id, name, adapter_type, status, session_write_guard)
-      values (${randomUUID()}::uuid, ${companyId}::uuid, 'Bad', 'opencode_local', 'idle', 'enforced')
+      update public.agents set session_reset_epoch = 99 where id = ${agentId}::uuid
     `)).rejects.toMatchObject({ cause: { code: "42501" } });
+  });
+
+  it("lets paperclip_app run Better Auth sign-up, sign-in, and session resolution", async () => {
+    const origin = "http://127.0.0.1:42199";
+    const previousSecret = process.env.BETTER_AUTH_SECRET;
+    const previousRateLimit = process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
+    process.env.BETTER_AUTH_SECRET = "b4-better-auth-secret-for-role-tests";
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
+    try {
+      const config = {
+        deploymentMode: "authenticated",
+        deploymentExposure: "private",
+        authBaseUrlMode: "explicit",
+        authPublicBaseUrl: origin,
+        authDisableSignUp: false,
+        allowedHostnames: ["127.0.0.1"],
+        port: 42199,
+      } as unknown as Config;
+      const auth = createBetterAuthInstance(appDb, config, [origin]);
+      const app = express();
+      app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
+      const email = `b4-${randomUUID()}@example.com`;
+      const password = "correct-horse-battery-staple";
+      const signUp = await request(app)
+        .post("/api/auth/sign-up/email")
+        .set("origin", origin)
+        .send({ email, password, name: "B4 Runtime User" });
+      expect(signUp.status).toBe(200);
+      const signIn = await request(app)
+        .post("/api/auth/sign-in/email")
+        .set("origin", origin)
+        .send({ email, password });
+      expect(signIn.status).toBe(200);
+      const rawCookies = signIn.headers["set-cookie"];
+      const cookies = (Array.isArray(rawCookies) ? rawCookies : rawCookies ? [rawCookies] : [])
+        .filter((cookie) => cookie.includes("session_token"));
+      expect(cookies.length).toBeGreaterThan(0);
+      const session = await request(app)
+        .get("/api/auth/get-session")
+        .set("cookie", cookies.map((cookie) => cookie.split(";")[0]).join("; "));
+      expect(session.status).toBe(200);
+      expect(session.body?.user?.email).toBe(email);
+      const accounts = await appDb.select().from(authAccounts).where(eq(authAccounts.userId, session.body.user.id));
+      expect(accounts).toHaveLength(1);
+    } finally {
+      if (previousSecret === undefined) delete process.env.BETTER_AUTH_SECRET;
+      else process.env.BETTER_AUTH_SECRET = previousSecret;
+      if (previousRateLimit === undefined) delete process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
+      else process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = previousRateLimit;
+    }
+  });
+
+  it("lets paperclip_app create and resolve secrets, manage adapter login sessions, plugin state/jobs, and chat leases", async () => {
+    const companyId = randomUUID();
+    await appDb.insert(companies).values({
+      id: companyId,
+      name: "B4 runtime subsystems",
+      issuePrefix: `R${companyId.slice(0, 7).toUpperCase()}`,
+    });
+
+    const previousKeyFile = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+    const tmpDir = path.join(os.tmpdir(), `paperclip-b4-secrets-${randomUUID()}`);
+    mkdirSync(tmpDir, { recursive: true });
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = path.join(tmpDir, "master.key");
+    try {
+      const secrets = secretService(appDb);
+      const secret = await secrets.create(companyId, {
+        name: `b4/${randomUUID()}`,
+        key: `B4_${randomUUID().slice(0, 8)}`,
+        provider: "local_encrypted",
+        value: "b4-runtime-secret",
+      });
+      expect(await secrets.resolveSecretValue(companyId, secret.id, "latest", {
+        accessContext: { consumerType: "system", consumerId: "b4-role-test" },
+      })).toBe("b4-runtime-secret");
+      const history = await appDb.execute<{ id: string }>(sql`
+        select id from public.secret_access_events where secret_id = ${secret.id}::uuid limit 1
+      `);
+      expect(history.length).toBeGreaterThan(0);
+    } finally {
+      if (previousKeyFile === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+      else process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = previousKeyFile;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const [environment] = await appDb.insert(environments).values({ name: `b4-env-${randomUUID()}`, driver: "sandbox" }).returning();
+    const loginStore = createDbAdapterAuthSessionStore(appDb);
+    const sessionId = randomUUID();
+    const publicSessionId = `b4-public-${randomUUID()}`;
+    const now = new Date();
+    await loginStore.insert({
+      id: sessionId,
+      publicSessionId,
+      companyId,
+      environmentId: environment!.id,
+      adapterType: "codex_local",
+      startedByUserId: "b4-user",
+      expiresAt: new Date(now.getTime() + 60_000),
+      at: now,
+    });
+    expect(await loginStore.get(sessionId)).toMatchObject({ id: sessionId, status: "starting" });
+    await loginStore.recordLeaseAcquired({ sessionId, providerLeaseId: "b4-lease", at: now });
+    await loginStore.setStatus({ sessionId, status: "waiting_for_user", at: new Date() });
+    expect(await loginStore.getByPublicId(publicSessionId, companyId, "codex_local")).toMatchObject({
+      id: sessionId,
+      status: "waiting_for_user",
+      providerLeaseId: "b4-lease",
+    });
+
+    const [plugin] = await appDb.insert(plugins).values({
+      pluginKey: `b4-plugin-${randomUUID()}`,
+      packageName: "@paperclipai/b4-test-plugin",
+      version: "1.0.0",
+      manifestJson: { id: "b4-test-plugin", name: "B4 Test", version: "1.0.0", apiVersion: 1 } as never,
+    }).returning();
+    const stateStore = pluginStateStore(appDb);
+    await stateStore.set(plugin!.id, { scopeKind: "instance", stateKey: "cursor", value: { page: 1 } });
+    expect(await stateStore.get(plugin!.id, "instance", "cursor")).toEqual({ page: 1 });
+    expect(await stateStore.list(plugin!.id)).toHaveLength(1);
+    await stateStore.delete(plugin!.id, "instance", "cursor");
+    expect(await stateStore.get(plugin!.id, "instance", "cursor")).toBeNull();
+    const jobStore = pluginJobStore(appDb);
+    await jobStore.syncJobDeclarations(plugin!.id, [{ jobKey: "sync", schedule: "*/5 * * * *" }]);
+    const jobs = await jobStore.listJobs(plugin!.id);
+    expect(jobs).toHaveLength(1);
+    const run = await jobStore.createRun({ jobId: jobs[0]!.id, pluginId: plugin!.id, trigger: "manual" });
+    await jobStore.markRunning(run.id);
+    await jobStore.completeRun(run.id, { status: "succeeded", durationMs: 1 });
+    expect(await jobStore.getRunById(run.id)).toMatchObject({ status: "succeeded" });
+    await appDb.insert(pluginConfig).values({
+      pluginId: plugin!.id,
+      companyId,
+      configJson: {},
+    });
+    const [job] = await appDb.select().from(pluginJobs).where(eq(pluginJobs.id, jobs[0]!.id));
+    expect(job?.status).toBe("active");
+
+    const agentId = randomUUID();
+    await appDb.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "B4 chat agent",
+      adapterType: "opencode_local",
+      status: "idle",
+      lifecycleState: "ready",
+    });
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    await appDb.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      applicationKey: `chat:slack:${connectionId}`,
+      name: "B4 Slack",
+      type: "chat",
+      status: "active",
+    });
+    await appDb.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId,
+      uid: connectionId,
+      name: "B4 Slack",
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+    });
+    const [endpoint] = await appDb.insert(chatEndpoints).values({
+      companyId,
+      connectionId,
+      provider: "slack",
+      publicId: `b4-chat-${randomUUID()}`,
+      assignedAgentId: agentId,
+      status: "active",
+    }).returning();
+    const leased = await withSlackBoardLease(
+      appDb,
+      { companyId, endpointId: endpoint!.id, actionId: `b4-${randomUUID()}` },
+      (async () => new Response("ok", { status: 200 })) as typeof fetch,
+      async (lease) => {
+        const response = await lease.fetch("https://example.invalid/b4");
+        await response.text();
+        return lease.commit(async (tx) => {
+          await tx.execute(sql`select 1`);
+          return "committed";
+        });
+      },
+    );
+    expect(leased).toBe("committed");
   });
 });
