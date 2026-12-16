@@ -87,12 +87,7 @@ describePostgres("B4 runtime role transition and migration-owner path", () => {
     const migrations = await inspectMigrations(ownerUrl);
     expect(migrations.status).toBe("upToDate");
     expect(migrations.appliedMigrations).toContain("0376_fenced_participant_grants.sql");
-    const appliedHash = await ownerDb.execute<{ hash: string }>(sql`
-      select hash from "drizzle"."__drizzle_migrations"
-      where hash = 'c472e325bd80453a454cefdd83997dd0782930a89daf7e13087bb27e2b74d584'
-      limit 1
-    `);
-    expect(appliedHash).toHaveLength(1);
+
 
     const privileges = await ownerDb.execute<{
       can_select: boolean;

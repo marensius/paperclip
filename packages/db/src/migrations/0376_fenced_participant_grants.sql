@@ -6,6 +6,8 @@
 --
 -- Inventory (table -> verbs a fenced participant transaction needs):
 --   application_instances (heartbeat writer, paperclip_app) -> SELECT, INSERT, UPDATE
+--   fenced SELECT deny-list covers credential/token-hash tables (agent_api_keys, agent_identity_keys,
+--   board_api_keys, mcp/muse/gateway token/hash tables, invite/join/device secrets, secret/plugin private tables)
 --   B4 runtime paperclip_app -> least-privilege DML on public app tables/sequences/functions,
 --   schema USAGE only, with all 0375 guard/private ACL restrictions re-asserted
 --   heartbeat_run_events (queue/session/recovery transactions) -> SELECT, INSERT
@@ -50,6 +52,33 @@ BEGIN
     'secret_access_events',
     'user_secret_definitions',
     'user_secret_declarations',
+    'agent_api_keys',
+    'agent_identity_keys',
+    'board_api_keys',
+    'cli_auth_challenges',
+    'chat_identity_links',
+    'chat_github_registrations',
+    'chat_teams_file_transfers',
+    'chat_voice_inbound_calls',
+    'chat_voice_sessions',
+    'connection_grants',
+    'connection_token_issuances',
+    'invites',
+    'join_requests',
+    'mcp_file_tickets',
+    'mcp_oauth_clients',
+    'mcp_oauth_device_requests',
+    'mcp_oauth_metadata_admissions',
+    'mcp_oauth_requests',
+    'mcp_oauth_tokens',
+    'muse_agent_bindings',
+    'muse_credentials',
+    'tool_mcp_gateway_tokens',
+    'tool_gateway_sessions',
+    'tool_access_audit_events',
+    'routine_webhook_test_receipts',
+    'dot_agent_bindings',
+    'grok_bot_dispatches',
     'plugin_config',
     'plugin_database',
     'plugin_entities',

@@ -234,6 +234,19 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     const byRole = Object.fromEntries(rows.map((row) => [row.role_name, row]));
     expect(byRole.paperclip_app).toMatchObject({ can_select: true, can_insert: true, can_update: true, can_delete: false });
     expect(byRole.paperclip_fenced).toMatchObject({ can_select: true, can_insert: false, can_update: false, can_delete: false });
+    const credentialTables = await adminDb.execute<{ table_name: string; can_select: boolean }>(sql`
+      select t.table_name, has_table_privilege('paperclip_fenced', format('public.%I', t.table_name), 'SELECT') as can_select
+      from (values
+        ('agent_api_keys'),
+        ('agent_identity_keys'),
+        ('board_api_keys'),
+        ('mcp_oauth_tokens'),
+        ('muse_credentials'),
+        ('tool_mcp_gateway_tokens'),
+        ('tool_gateway_sessions')
+      ) as t(table_name)
+    `);
+    expect(credentialTables.every((row) => row.can_select === false)).toBe(true);
   });
 
   it("skips stale-epoch session writes and runtime pointer updates under the fence", async () => {
