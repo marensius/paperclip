@@ -354,9 +354,11 @@ test("trusted PR CI pins an immutable workflow release and rejects mutable helpe
   const trusted = readFileSync(new URL("../../workflows/pr-trusted.yml", import.meta.url), "utf8");
   const routing = readFileSync(new URL("../../workflows/ci-routing.yml", import.meta.url), "utf8");
   const authorize = readFileSync(new URL("../../../scripts/ci-profile/authorize.mjs", import.meta.url), "utf8");
+  const trustedReleaseSha = "9680a543d791178c14d519a1afb1b689fcdf1e7c";
+  const routingReleaseSha = "63e9a243fc6636c36a9a93d2ff43b0f19143e82d";
   const bindsImmutableRelease = ({ prSource, trustedSource, routingSource, authorizeSource }) => {
-    assert.match(prSource, /^\s+uses: marensius\/paperclip\/\.github\/workflows\/pr-trusted\.yml@[0-9a-f]{40}\s*$/m);
-    assert.match(trustedSource, /^\s+uses: marensius\/paperclip\/\.github\/workflows\/ci-routing\.yml@[0-9a-f]{40}\s*$/m);
+    assert.match(prSource, new RegExp(`^\\s+uses: marensius/paperclip/\\.github/workflows/pr-trusted\\.yml@${trustedReleaseSha}\\s*$`, "m"));
+    assert.match(trustedSource, new RegExp(`^\\s+uses: marensius/paperclip/\\.github/workflows/ci-routing\\.yml@${routingReleaseSha}\\s*$`, "m"));
     assert.doesNotMatch(prSource, /@(?:master|main|refs\/heads\/)/);
     assert.doesNotMatch(trustedSource, /ci-routing\.yml@(?:master|main|refs\/heads\/)/);
     assert.doesNotMatch(routingSource, /git\/ref\/heads\/master/);
@@ -379,6 +381,8 @@ test("trusted PR CI pins an immutable workflow release and rejects mutable helpe
     { routingSource: routing.replace(/export TRUSTED_PROFILE_SHA="[0-9a-f]{40}"/, 'export TRUSTED_PROFILE_SHA="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)"') },
     { routingSource: routing.replace("CI_PROFILE_AUTHORIZE_EOF", "CI_PROFILE_AUTHORIZE_EOF\n          # mutated") },
     { authorizeSource: authorize.replace("const repositoryId = 1170821064;", "const repositoryId = 1;") },
+    { prSource: pr.replace(trustedReleaseSha, "3419a538b43693943e95ec15dff04e58e9854800") },
+    { trustedSource: trusted.replace(routingReleaseSha, "3419a538b43693943e95ec15dff04e58e9854800") },
   ];
   for (const mutated of mutableCases) {
     assert.throws(() => bindsImmutableRelease({
