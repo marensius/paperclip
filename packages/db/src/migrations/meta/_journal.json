@@ -2626,6 +2626,13 @@
       "when": 1797350000000,
       "tag": "0376_fenced_participant_grants",
       "breakpoints": true
+    },
+    {
+      "idx": 377,
+      "version": "7",
+      "when": 1797400000000,
+      "tag": "0377_fenced_transaction_lock_grants",
+      "breakpoints": true
     }
   ]
 }

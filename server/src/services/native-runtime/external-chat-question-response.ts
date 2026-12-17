@@ -548,7 +548,9 @@ async function resolveQuestionResponseChain(
       comment: issueComments,
       conversation: chatConversations,
       endpoint: chatEndpoints,
-      identity: chatIdentityLinks,
+      identityId: chatIdentityLinks.id,
+      identityStatus: chatIdentityLinks.status,
+      identityPaperclipUserId: chatIdentityLinks.paperclipUserId,
     })
     .from(chatActions)
     .innerJoin(
@@ -633,7 +635,9 @@ async function resolveQuestionResponseChain(
       comment: issueComments,
       conversation: chatConversations,
       endpoint: chatEndpoints,
-      identity: chatIdentityLinks,
+      identityId: chatIdentityLinks.id,
+      identityStatus: chatIdentityLinks.status,
+      identityPaperclipUserId: chatIdentityLinks.paperclipUserId,
     })
     .from(chatPublications)
     .innerJoin(
@@ -755,7 +759,9 @@ async function resolveQuestionResponseChain(
     comment,
     conversation,
     endpoint,
-    identity,
+    identityId,
+    identityStatus,
+    identityPaperclipUserId,
   } = actions[0]!;
   if (action) {
     if (chain.actionIds.has(action.id)) return null;
@@ -839,8 +845,8 @@ async function resolveQuestionResponseChain(
     !publication.providerMessageId ||
     publication.issueId !== binding.issueId ||
     record(publication.payload).interactionId !== interaction.id ||
-    identity.status !== "linked" ||
-    identity.paperclipUserId !== interaction.resolvedByUserId
+    identityStatus !== "linked" ||
+    identityPaperclipUserId !== interaction.resolvedByUserId
   )
     return null;
   const marker: Marker = {
@@ -910,7 +916,7 @@ async function resolveQuestionResponseChain(
         generation: conversation.sessionGeneration,
       },
       endpointId: endpoint.id,
-      identityId: identity.id,
+      identityId,
     }),
   };
   if (

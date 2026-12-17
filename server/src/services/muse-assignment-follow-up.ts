@@ -12,7 +12,7 @@ export async function publishActiveMuseComment(db: Db, input: {
 }): Promise<false | { assignmentId: string; consumed: boolean }> {
   // Mailbox writers and cursor readers share the binding lock. An event is a
   // reference to task input; it never grants tools or steers the provider.
-  const [binding] = await db.select().from(museAgentBindings).where(and(
+  const [binding] = await db.select({ id: museAgentBindings.id, companyId: museAgentBindings.companyId, agentId: museAgentBindings.agentId, generation: museAgentBindings.generation, status: museAgentBindings.status, revokedAt: museAgentBindings.revokedAt }).from(museAgentBindings).where(and(
     eq(museAgentBindings.id, input.bindingId), eq(museAgentBindings.companyId, input.companyId),
     eq(museAgentBindings.agentId, input.agentId), eq(museAgentBindings.status, "ready"),
     isNull(museAgentBindings.revokedAt))).for("update");
@@ -67,7 +67,7 @@ export async function consumeMuseHistoryReceipt(db: Db, operation: typeof museRu
       sql`${agentWakeupRequests.payload}->>'museAssignmentFollowUp' = ${source.id}`)).orderBy(agentWakeupRequests.createdAt,agentWakeupRequests.id).for("update");
     await tx.select({id:heartbeatRuns.id}).from(heartbeatRuns).where(eq(heartbeatRuns.id,source.runId)).for("update");
     return withExternalAdmissionGuard(tx,source.companyId,source.agentId,async()=>{
-    const [binding] = await tx.select().from(museAgentBindings).where(and(
+    const [binding] = await tx.select({ id: museAgentBindings.id, companyId: museAgentBindings.companyId, agentId: museAgentBindings.agentId, generation: museAgentBindings.generation, status: museAgentBindings.status, revokedAt: museAgentBindings.revokedAt }).from(museAgentBindings).where(and(
       eq(museAgentBindings.id, source.bindingId), eq(museAgentBindings.companyId, source.companyId),
       eq(museAgentBindings.agentId, source.agentId), eq(museAgentBindings.generation, source.bindingGeneration),
       eq(museAgentBindings.status, "ready"), isNull(museAgentBindings.revokedAt))).for("update");
