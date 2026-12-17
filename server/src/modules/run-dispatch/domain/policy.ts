@@ -63,7 +63,8 @@ export type ScheduledRetryGateErrorCode =
   | "issue_paused"
   | "issue_dependencies_blocked"
   | "issue_disposition_repair_superseded"
-  | "issue_waiting_for_response";
+  | "issue_waiting_for_response"
+  | "stale_after_session_reset";
 
 export type GateDecision =
   | { allowed: true }
@@ -118,7 +119,8 @@ export type QueuedRunStalenessErrorCode =
   | "issue_execution_lock_changed"
   | "issue_blocked"
   | "issue_review_participant_changed"
-  | "issue_continuation_waiting_on_review";
+  | "issue_continuation_waiting_on_review"
+  | "stale_after_session_reset";
 
 export type StalenessDecision =
   | { stale: false }

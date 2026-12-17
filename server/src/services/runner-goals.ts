@@ -20,6 +20,7 @@ import type {
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { dispatchLiveRunnerGoalControl } from "./runner-goal-control-broker.js";
 import { publishLiveEvent } from "./live-events.js";
+import { fencedTransaction, isRunEpochStale } from "./fenced-participant-pool.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
 const OPEN_ACTION_STATUSES = ["pending", "delivering", "delivered"] as const;
@@ -369,7 +370,7 @@ export function runnerGoalService(
       );
     }
 
-    const accepted = await db.transaction(async (tx) => {
+    const accepted = await fencedTransaction(db, { companyId, agentId: request.agentId }, async (tx) => {
       await tx.insert(agentTaskSessions).values({
         companyId,
         agentId: request.agentId,
@@ -657,7 +658,12 @@ export async function applyRunnerGoalPrpEvent(
     "turn.cancelled",
   ].includes(event.eventType)) return null;
   const payload = asRecord(event.payload) ?? {};
-  const changed = await db.transaction(async (tx) => {
+  const changed = await fencedTransaction(db, { companyId: binding.companyId, agentId: binding.agentId }, async (tx, fence) => {
+    if (event.sourceRunId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(event.sourceRunId)) {
+      const [sourceRun] = await tx.select({ sessionResetEpoch: heartbeatRuns.sessionResetEpoch })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, event.sourceRunId)).limit(1);
+      if (sourceRun && isRunEpochStale(sourceRun.sessionResetEpoch, fence)) return null;
+    }
     const [issue] = await tx.select().from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).for("update");
     if (issue?.conversationAgentId) {
       const [run] = event.sourceRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, event.sourceRunId)) : [];
@@ -853,7 +859,7 @@ export async function failRunnerGoalAction(
   requestId: string,
   errorCode: string,
 ): Promise<RunnerGoalProjection | null> {
-  const changed = await db.transaction(async (tx) => {
+  const changed = await fencedTransaction(db, { companyId: binding.companyId, agentId: binding.agentId }, async (tx) => {
     const [session] = await tx.select().from(agentTaskSessions).where(and(
       eq(agentTaskSessions.companyId, binding.companyId),
       eq(agentTaskSessions.agentId, binding.agentId),
@@ -903,7 +909,7 @@ export async function blockRunnerGoalRecovery(
   binding: { companyId: string; issueId: string; agentId: string; adapterType: string },
   reason = "provider_session_goal_recovery_failed",
 ): Promise<RunnerGoalProjection | null> {
-  const changed = await db.transaction(async (tx) => {
+  const changed = await fencedTransaction(db, { companyId: binding.companyId, agentId: binding.agentId }, async (tx) => {
     const [session] = await tx.select().from(agentTaskSessions).where(and(
       eq(agentTaskSessions.companyId, binding.companyId),
       eq(agentTaskSessions.agentId, binding.agentId),

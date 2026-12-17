@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../../../services/fenced-participant-pool.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
@@ -1048,7 +1049,15 @@ export function createWakeAdmissionWriter(): WakeAdmissionWriter {
 export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAdapterDeps): IssueLockWriter {
   return {
     async withIssueExecutionLock(input, fn): Promise<ReleaseTransactionResult & { run: RunSnapshot }> {
-      return db.transaction(async (rawTx) => {
+      const [runMeta] = await db
+        .select({ agentId: heartbeatRuns.agentId })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+        .limit(1);
+      if (!runMeta) {
+        throw new Error(`wake-queue: run ${input.runId} was not found while releasing issue execution`);
+      }
+      return fencedTransaction(db, { companyId: input.companyId, agentId: runMeta.agentId }, async (rawTx) => {
         const tx = rawTx as unknown as Db;
         const run = await tx
           .select()

@@ -3,7 +3,7 @@ import { drizzle as drizzlePg } from "drizzle-orm/postgres-js";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
-import { installDatabaseWorkSignals } from "./work-signals.js";
+import { adoptDatabaseWorkSignals, installDatabaseWorkSignals } from "./work-signals.js";
 import * as schema from "./schema/index.js";
 
 const MIGRATIONS_FOLDER = fileURLToPath(new URL("./migrations", import.meta.url));
@@ -258,6 +258,35 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
 // work needs for progress writes. Keep connection configuration private to the
 // originating Db lifetime; callers receive neither URLs nor credentials.
 const dedicatedDbFactories = new WeakMap<object, () => Db>();
+const clientAliases = new WeakMap<object, object>();
+
+/** Resolve a facade/proxy back to the root client it was adopted from. */
+export function resolveDatabaseClientIdentity<T extends Db>(db: T): T {
+  let current = db as unknown as object;
+  const seen = new Set<object>();
+  while (clientAliases.has(current) && !seen.has(current)) {
+    seen.add(current);
+    current = clientAliases.get(current)!;
+  }
+  return current as unknown as T;
+}
+
+/**
+ * Register `facade` as a transparent identity over `owner` for the private
+ * client capabilities (work signals, dedicated connections, liveness pool).
+ * Required when a service wraps a root Db in a proxy while preserving its
+ * connection lifecycle identity.
+ */
+export function adoptDatabaseClientIdentity<T extends Db>(facade: T, owner: Db): T {
+  const canonicalOwner = resolveDatabaseClientIdentity(owner);
+  adoptDatabaseWorkSignals(facade, canonicalOwner);
+  clientAliases.set(facade, canonicalOwner);
+  const dedicated = dedicatedDbFactories.get(canonicalOwner);
+  if (dedicated) dedicatedDbFactories.set(facade, dedicated);
+  const livenessFactory = livenessDbFactories.get(canonicalOwner);
+  if (livenessFactory) livenessDbFactories.set(facade, livenessFactory);
+  return facade;
+}
 
 export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>): Promise<T> {
   const factory = dedicatedDbFactories.get(db);
@@ -278,19 +307,21 @@ const LIVENESS_POOL_MAX_CONNECTIONS = 2;
 /** The private liveness pool for a `createDb` client; other clients (test
  * doubles, transactions) are returned unchanged. */
 export function livenessDb(db: Db): Db {
-  const existing = livenessDbs.get(db);
+  const canonical = resolveDatabaseClientIdentity(db);
+  const existing = livenessDbs.get(canonical);
   if (existing) return existing;
-  const factory = livenessDbFactories.get(db);
+  const factory = livenessDbFactories.get(canonical);
   if (!factory) return db;
   const created = factory();
-  livenessDbs.set(db, created);
+  livenessDbs.set(canonical, created);
   return created;
 }
 
 /** Ends the liveness pool if one was created. The ended pool stays cached, so
  * a late renewal fails like a query on the ended primary pool. */
 export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<void> {
-  await livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  const canonical = resolveDatabaseClientIdentity(db);
+  await livenessDbs.get(canonical)?.$client.end({ timeout: timeoutSeconds });
 }
 
 export function createDb(url: string, options?: DatabaseClientOptions) {
@@ -1050,6 +1081,52 @@ async function discoverMigrationTableSchema(sql: ReturnType<typeof postgres>): P
   if (publicSchema) return publicSchema.schemaName;
 
   return rows[0]?.schemaName ?? null;
+}
+
+export type DatabaseRoleAttributes = {
+  roleName: string;
+  rolsuper: boolean;
+  rolcreaterole: boolean;
+  rolcanlogin: boolean;
+  rolinherit: boolean;
+  canCreatePublic: boolean;
+};
+
+/**
+ * Read-only probe of the login role used by a connection string. Used to keep
+ * migrations on a dedicated migration-owner connection while the runtime
+ * connects as non-superuser paperclip_app.
+ */
+export async function inspectDatabaseRole(url: string): Promise<DatabaseRoleAttributes> {
+  const sql = createUtilitySql(url);
+  try {
+    const rows = await sql<{
+      role_name: string;
+      rolsuper: boolean;
+      rolcreaterole: boolean;
+      rolcanlogin: boolean;
+      rolinherit: boolean;
+      can_create_public: boolean;
+    }[]>`
+      select current_user::text as role_name,
+             r.rolsuper, r.rolcreaterole, r.rolcanlogin, r.rolinherit,
+             has_schema_privilege(current_user, 'public', 'CREATE') as can_create_public
+      from pg_roles r
+      where r.rolname = current_user
+    `;
+    const row = rows[0];
+    if (!row) throw new Error("Database role probe returned no rows.");
+    return {
+      roleName: row.role_name,
+      rolsuper: row.rolsuper === true,
+      rolcreaterole: row.rolcreaterole === true,
+      rolcanlogin: row.rolcanlogin === true,
+      rolinherit: row.rolinherit === true,
+      canCreatePublic: row.can_create_public === true,
+    };
+  } finally {
+    await sql.end();
+  }
 }
 
 export async function inspectMigrations(url: string): Promise<MigrationState> {

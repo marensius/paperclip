@@ -76,8 +76,11 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
     async updateConfiguration(id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
       const existing = await records.getById(id);
       if (!existing) return null;
-      const agent = await effects.transaction(db, existing.companyId, (tx, publications) =>
-        updateAgentConfiguration(tx, effects, id, data, options, publications));
+      const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
+        const updated = await updateAgentConfiguration(tx, effects, id, data, options, publications);
+        if (updated) await effects.clearExecutionState(tx, existing, updated);
+        return updated;
+      }, { fence: { companyId: existing.companyId, agentId: id } });
       scheduleAgentLifecycle(db, id);
       return agent;
     },
@@ -85,10 +88,12 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
       const existing = await records.getById(id);
       if (!existing) return null;
       const agent = await effects.transaction(db, existing.companyId, async (tx, publications) => {
-        await updateAgentConfiguration(tx, effects, id, data, options, publications);
+        const updated = await updateAgentConfiguration(tx, effects, id, data, options, publications);
         await createLifecycleStore(tx, effects).change(id, command, { reason: command === "resume" ? "user" : "manual" });
-        return agentRecords(tx, effects).getById(id);
-      });
+        const record = await agentRecords(tx, effects).getById(id);
+        if (record) await effects.clearExecutionState(tx, existing, record);
+        return record;
+      }, { fence: { companyId: existing.companyId, agentId: id } });
       scheduleAgentLifecycle(db, id);
       return agent;
     },

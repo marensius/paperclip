@@ -158,6 +158,12 @@ import {
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
+import {
+  type AgentFenceTarget,
+  fencedTransaction,
+  getActiveFencedTransaction,
+  isRunEpochStale,
+} from "../fenced-participant-pool.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
 import type { createHeartbeatRunState } from "./run-state.js";
@@ -701,7 +707,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const issueId = readNonEmptyString(
       parseObject(run.contextSnapshot).issueId,
     );
-    if (!issueId || run.invocationSource !== "automation") return onClear(db);
+    if (!issueId || run.invocationSource !== "automation") return fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx) => onClear(tx));
     await options.beforeChatControlRecoveryCheck?.({
       runId: run.id,
       issueId,
@@ -735,12 +741,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           (admission === "admitted" ||
             (admission === "historical" && expected === "historical"))
         )
-          return onClear(db);
+          return fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx) => onClear(tx));
       }
     }
     let terminal: typeof heartbeatRuns.$inferSelect | null = null;
     try {
-      const attempt = () => db.transaction(async (tx) => {
+      const attempt = () => fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx, fence) => {
         terminal = null;
         // Same queue-edit lock order, then the close committer's conversation
         // row. NOWAIT releases partial locks on contention. Claim defers to the
@@ -784,6 +790,31 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           current.status !== (stage === "claim" ? "queued" : "running")
         )
           return null;
+        if (isRunEpochStale(current.sessionResetEpoch, fence)) {
+          const now = new Date();
+          [terminal] = await tx
+            .update(heartbeatRuns)
+            .set({
+              status: "cancelled",
+              errorCode: "stale_after_session_reset",
+              error: "Run epoch is older than the agent session reset epoch.",
+              finishedAt: now,
+              updatedAt: now,
+            })
+            .where(and(eq(heartbeatRuns.id, current.id), eq(heartbeatRuns.status, current.status)))
+            .returning();
+          if (terminal && current.wakeupRequestId) {
+            await tx
+              .update(agentWakeupRequests)
+              .set({ status: "skipped", error: "stale_after_session_reset", finishedAt: now, updatedAt: now })
+              .where(and(eq(agentWakeupRequests.id, current.wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+          }
+          await tx
+            .update(issues)
+            .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+            .where(and(eq(issues.companyId, current.companyId), eq(issues.id, issueId), eq(issues.executionRunId, current.id)));
+          return null;
+        }
         const admission = readChatControlRecoveryAdmission(current);
         const expectedAdmission = readChatControlRecoveryAdmission(run);
         const admissionLost =
@@ -958,9 +989,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!["pending_dispatch", "delivered"].includes(caseHandoffReceipt.state) || caseHandoffReceipt.toAgentId !== run.agentId ||
           !current || current.version !== caseHandoffReceipt.version || current.issueId !== caseHandoffReceipt.issueId ||
           current.agentId !== run.agentId || (!run.startedAt && current.statusVersion !== caseHandoffReceipt.appliedIssueStatusVersion)) {
-        const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
-          errorCode: "case_handoff_superseded", error: "This case handoff was cancelled or superseded.", updatedAt: new Date() })
-          .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "queued"))).returning();
+        const cancelled = await fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx) =>
+          tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
+            errorCode: "case_handoff_superseded", error: "This case handoff was cancelled or superseded.", updatedAt: new Date() })
+            .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "queued")))
+            .returning().then((rows) => rows[0] ?? null));
         if (cancelled) await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: new Date(), error: cancelled.error });
         return null;
       }
@@ -1251,8 +1284,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
-        ? await db
-            .transaction(async (tx) => {
+        ? await fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx) => {
               // Match the queue-edit lock order: issue, wake, then run. Once the
               // run becomes running, a concurrent discard must observe the
               // claimed wake and return an explicit conflict; if discard wins,
@@ -1294,6 +1326,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 lockedRun.wakeupRequestId !== wake.id
               ) {
                 return { kind: "stale" as const, run: null };
+              }
+              {
+                const fence = getActiveFencedTransaction()?.fence;
+                if (fence && isRunEpochStale(lockedRun.sessionResetEpoch, fence)) {
+                  const now = new Date();
+                  const [cancelled] = await tx
+                    .update(heartbeatRuns)
+                    .set({
+                      status: "cancelled",
+                      errorCode: "stale_after_session_reset",
+                      error: "Run epoch is older than the agent session reset epoch.",
+                      finishedAt: now,
+                      updatedAt: now,
+                    })
+                    .where(and(eq(heartbeatRuns.id, lockedRun.id), eq(heartbeatRuns.status, "queued")))
+                    .returning();
+                  if (!cancelled) return { kind: "stale" as const, run: null };
+                  await tx
+                    .update(agentWakeupRequests)
+                    .set({ status: "skipped", error: "stale_after_session_reset", finishedAt: now, updatedAt: now })
+                    .where(eq(agentWakeupRequests.id, wake.id));
+                  await tx
+                    .update(issues)
+                    .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+                    .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
+                  return { kind: "cancelled" as const, run: cancelled };
+                }
               }
 
               if (lockedRun.invocationSource === "automation") {
@@ -1392,7 +1451,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // envelope. Preserve their established claim path; only an
                 // explicitly bound queued-message envelope is subject to the
                 // live-comment discard gate below.
-                await withExternalAdmissionGuard(tx, run.companyId, run.agentId, () => assertNoExternalOverlap(tx, run.companyId, run.agentId));
+                await withExternalAdmissionGuard(tx as never, run.companyId, run.agentId, () => assertNoExternalOverlap(tx as never, run.companyId, run.agentId));
                 const [claimedRun] = await tx
                   .update(heartbeatRuns)
                   .set({
@@ -1480,7 +1539,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 };
               }
 
-              await withExternalAdmissionGuard(tx, run.companyId, run.agentId, () => assertNoExternalOverlap(tx, run.companyId, run.agentId));
+              await withExternalAdmissionGuard(tx as never, run.companyId, run.agentId, () => assertNoExternalOverlap(tx as never, run.companyId, run.agentId));
               await tx
                 .update(agentWakeupRequests)
                 .set({
@@ -1562,6 +1621,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const claimed = queuedCommentClaim
       ? queuedCommentClaim.run
       : await withChatControlRecoveryGate(run, "claim", async (tx) => {
+          const activeFence = getActiveFencedTransaction()?.fence;
+          if (activeFence && isRunEpochStale(run.sessionResetEpoch, activeFence)) {
+            const now = new Date();
+            const [cancelled] = await tx
+              .update(heartbeatRuns)
+              .set({
+                status: "cancelled",
+                errorCode: "stale_after_session_reset",
+                error: "Run epoch is older than the agent session reset epoch.",
+                finishedAt: now,
+                updatedAt: now,
+              })
+              .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")))
+              .returning();
+            if (!cancelled) return null;
+            if (run.wakeupRequestId) {
+              await tx
+                .update(agentWakeupRequests)
+                .set({ status: "skipped", error: "stale_after_session_reset", finishedAt: now, updatedAt: now })
+                .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), ne(agentWakeupRequests.status, "cancelled")));
+            }
+            const staleIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+            if (staleIssueId) {
+              await tx
+                .update(issues)
+                .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+                .where(and(eq(issues.companyId, run.companyId), eq(issues.id, staleIssueId), eq(issues.executionRunId, run.id)));
+            }
+            return null;
+          }
           const claimValues = {
             status: "running",
             runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${JSON.stringify({ adapterDispatch: { adapterType: agent.adapterType } })}::jsonb`,
@@ -1687,7 +1776,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   // quiescent while the database still held part of the old claim.
   async function releaseRunClaimedJustBeforeSuppression(runId: string) {
     const now = new Date();
-    await db.transaction(async (tx) => {
+    const [runMeta] = await db
+      .select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId))
+      .limit(1);
+    if (!runMeta) return;
+    await fencedTransaction(db, { companyId: runMeta.companyId, agentId: runMeta.agentId }, async (tx) => {
       const released = await tx
         .update(heartbeatRuns)
         .set({
@@ -2431,7 +2526,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       };
       if (waitCondition && issueId && isUuidLike(issueId)) {
         const waitIssueId = issueId;
-        return db.transaction(async (tx) => {
+        return fencedTransaction(db, { companyId: agent.companyId, agentId }, async (tx) => {
           await tx.execute(sql`select id from issues where id = ${waitIssueId} and company_id = ${agent.companyId} for update`);
           return recordExecutionWait(tx as unknown as Db, {
             issueId: waitIssueId, request, condition: waitCondition, coalesce: coalesceExecutionWait,
@@ -2785,8 +2880,83 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
 
-      const outcome = await db
-        .transaction(async (tx) => {
+      const discoverPrelockAgents = async (): Promise<AgentFenceTarget[]> => {
+        if (!isUuidLike(issueId)) return [];
+        const [issueHint] = await db
+          .select({ executionRunId: issues.executionRunId })
+          .from(issues)
+          .where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issueId)))
+          .limit(1);
+        const rows = await db
+          .select({ agentId: heartbeatRuns.agentId })
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.companyId, agent.companyId),
+            inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
+            or(
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+              eq(heartbeatRuns.nativeIssueId, issueId),
+              ...(issueHint?.executionRunId
+                ? [eq(heartbeatRuns.id, issueHint.executionRunId)]
+                : []),
+            ),
+          ));
+        const targets = new Map<string, AgentFenceTarget>();
+        for (const row of rows) {
+          if (!row.agentId || row.agentId === agentId) continue;
+          targets.set(row.agentId, { companyId: agent.companyId, agentId: row.agentId });
+        }
+        return [...targets.values()];
+      };
+      const prelockAgents = await discoverPrelockAgents();
+
+      const outcome = await fencedTransaction(db, { companyId: agent.companyId, agentId }, async (tx, fence) => {
+          const [lockedAgent] = await tx
+            .select()
+            .from(agents)
+            .where(and(eq(agents.id, agentId), eq(agents.companyId, agent.companyId)))
+            .limit(1);
+          if (
+            !lockedAgent
+            || (fence.authoritative && (fence.terminatedAt !== null || lockedAgent.lifecycleVersion !== fence.lifecycleVersion))
+          ) {
+            if (caseRequest) return { kind: "skipped" as const };
+            throw conflict("Agent changed state while acquiring the session fence", {
+              status: lockedAgent?.status ?? null,
+              reason: "agent_state_changed",
+            });
+          }
+          const lockedInvokability = await getAgentInvokability(
+            isAgentAwaitingSetup(lockedAgent) ? { ...lockedAgent, status: "idle" } : lockedAgent,
+            tx,
+          );
+          if (!lockedInvokability.invokable) {
+            if (caseRequest) return { kind: "skipped" as const };
+            if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
+              await tx.insert(agentWakeupRequests).values({
+                ...durableReceiptFields,
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason: "agent.not_invokable",
+                payload,
+                status: "skipped",
+                error: lockedInvokability.message,
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+                finishedAt: new Date(),
+              });
+              return { kind: "skipped" as const };
+            }
+            throw conflict(lockedInvokability.message, {
+              status: lockedAgent.status,
+              reason: lockedInvokability.reason,
+              invalidOrgChain: lockedInvokability.invalidOrgChain,
+              ...lockedInvokability.details,
+            });
+          }
           await tx.execute(
             sql`select id from issues where id = ${issueId} and company_id = ${agent.companyId} for update`,
           );
@@ -3390,92 +3560,101 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const reason = issueCancelled
               ? "Cancelled because the issue was cancelled before the scheduled retry became due"
               : "Cancelled because the issue was reassigned before the scheduled retry became due";
-            const cancelled = await tx
-              .update(heartbeatRuns)
-              .set({
-                status: "cancelled",
-                finishedAt: now,
-                error: reason,
-                errorCode: issueCancelled
-                  ? "issue_cancelled"
-                  : "issue_reassigned",
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(heartbeatRuns.id, scheduledRun.id),
-                  eq(heartbeatRuns.status, "scheduled_retry"),
-                ),
-              )
-              .returning()
-              .then((rows) => rows[0] ?? null);
-
-            if (!cancelled) return false;
-
-            if (scheduledRun.wakeupRequestId) {
-              await tx
-                .update(agentWakeupRequests)
-                .set({
-                  status: "cancelled",
-                  finishedAt: now,
-                  error: reason,
-                  updatedAt: now,
-                })
-                .where(
-                  eq(agentWakeupRequests.id, scheduledRun.wakeupRequestId),
-                );
-            }
-
-            if (issue.executionRunId === scheduledRun.id) {
-              await tx
-                .update(issues)
-                .set({
-                  executionRunId: null,
-                  executionAgentNameKey: null,
-                  executionLockedAt: null,
-                  updatedAt: now,
-                })
-                .where(
-                  and(
-                    eq(issues.id, issue.id),
-                    eq(issues.executionRunId, scheduledRun.id),
-                  ),
-                );
-            }
-
-            const eventSeq = await allocateHeartbeatRunEventSeq(
+            const cancelled = await fencedTransaction(
               tx as unknown as Db,
-              cancelled.id,
+              { companyId: scheduledRun.companyId, agentId: scheduledRun.agentId },
+              async (retryTx) => {
+                const cancelledRow = await retryTx
+                  .update(heartbeatRuns)
+                  .set({
+                    status: "cancelled",
+                    finishedAt: now,
+                    error: reason,
+                    errorCode: issueCancelled
+                      ? "issue_cancelled"
+                      : "issue_reassigned",
+                    updatedAt: now,
+                  })
+                  .where(
+                    and(
+                      eq(heartbeatRuns.id, scheduledRun.id),
+                      eq(heartbeatRuns.status, "scheduled_retry"),
+                    ),
+                  )
+                  .returning()
+                  .then((rows) => rows[0] ?? null);
+
+                if (!cancelledRow) return null;
+
+                if (scheduledRun.wakeupRequestId) {
+                  await retryTx
+                    .update(agentWakeupRequests)
+                    .set({
+                      status: "cancelled",
+                      finishedAt: now,
+                      error: reason,
+                      updatedAt: now,
+                    })
+                    .where(
+                      eq(agentWakeupRequests.id, scheduledRun.wakeupRequestId),
+                    );
+                }
+
+                if (issue.executionRunId === scheduledRun.id) {
+                  await retryTx
+                    .update(issues)
+                    .set({
+                      executionRunId: null,
+                      executionAgentNameKey: null,
+                      executionLockedAt: null,
+                      updatedAt: now,
+                    })
+                    .where(
+                      and(
+                        eq(issues.id, issue.id),
+                        eq(issues.executionRunId, scheduledRun.id),
+                      ),
+                    );
+                }
+
+                const eventSeq = await allocateHeartbeatRunEventSeq(
+                  retryTx as unknown as Db,
+                  cancelledRow.id,
+                );
+
+                await retryTx.insert(heartbeatRunEvents).values({
+                  companyId: cancelledRow.companyId,
+                  runId: cancelledRow.id,
+                  agentId: cancelledRow.agentId,
+                  seq: eventSeq,
+                  eventType: "lifecycle",
+                  stream: "system",
+                  level: "warn",
+                  message: issueCancelled
+                    ? "Scheduled retry cancelled because issue was cancelled before it became due"
+                    : "Scheduled retry cancelled because issue ownership changed before it became due",
+                  payload: {
+                    issueId: issue.id,
+                    issueStatus: issue.status,
+                    scheduledRetryAttempt: cancelledRow.scheduledRetryAttempt,
+                    scheduledRetryAt: cancelledRow.scheduledRetryAt
+                      ? new Date(cancelledRow.scheduledRetryAt).toISOString()
+                      : null,
+                    scheduledRetryReason: cancelledRow.scheduledRetryReason,
+                    previousRetryAgentId: cancelledRow.agentId,
+                    currentAssigneeAgentId: issue.assigneeAgentId,
+                  },
+                });
+                await retryTx
+                  .update(heartbeatRuns)
+                  .set({ nextEventSeq: eventSeq + 1, updatedAt: now })
+                  .where(eq(heartbeatRuns.id, cancelledRow.id));
+
+                return cancelledRow;
+              },
             );
 
-            await tx.insert(heartbeatRunEvents).values({
-              companyId: cancelled.companyId,
-              runId: cancelled.id,
-              agentId: cancelled.agentId,
-              seq: eventSeq,
-              eventType: "lifecycle",
-              stream: "system",
-              level: "warn",
-              message: issueCancelled
-                ? "Scheduled retry cancelled because issue was cancelled before it became due"
-                : "Scheduled retry cancelled because issue ownership changed before it became due",
-              payload: {
-                issueId: issue.id,
-                issueStatus: issue.status,
-                scheduledRetryAttempt: cancelled.scheduledRetryAttempt,
-                scheduledRetryAt: cancelled.scheduledRetryAt
-                  ? new Date(cancelled.scheduledRetryAt).toISOString()
-                  : null,
-                scheduledRetryReason: cancelled.scheduledRetryReason,
-                previousRetryAgentId: cancelled.agentId,
-                currentAssigneeAgentId: issue.assigneeAgentId,
-              },
-            });
-            await tx
-              .update(heartbeatRuns)
-              .set({ nextEventSeq: eventSeq + 1, updatedAt: now })
-              .where(eq(heartbeatRuns.id, cancelled.id));
-
+            if (!cancelled) return false;
             cancelledRunsToEmit.push(cancelled);
 
             return true;
@@ -3526,42 +3705,51 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issue.assigneeAgentId &&
             activeExecutionRun.agentId !== issue.assigneeAgentId
           ) {
-            const cancelled = await tx
-              .update(heartbeatRuns)
-              .set({
-                status: "cancelled",
-                finishedAt: new Date(),
-                error:
-                  "Execution lock released after issue reassigned to a different agent",
-                errorCode: "lock_released_on_reassignment",
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(heartbeatRuns.id, activeExecutionRun.id),
-                  eq(heartbeatRuns.status, activeExecutionRun.status),
-                ),
-              )
-              .returning();
-            if (cancelled.length > 0) {
-              cancelledRunsToEmit.push(cancelled[0]);
-              if (activeExecutionRun.wakeupRequestId) {
-                await tx
-                  .update(agentWakeupRequests)
+            const reassignedRun = activeExecutionRun;
+            const cancelled = await fencedTransaction(
+              tx as unknown as Db,
+              { companyId: reassignedRun.companyId, agentId: reassignedRun.agentId },
+              async (releaseTx) => {
+                const now = new Date();
+                const rows = await releaseTx
+                  .update(heartbeatRuns)
                   .set({
                     status: "cancelled",
-                    finishedAt: new Date(),
+                    finishedAt: now,
                     error:
                       "Execution lock released after issue reassigned to a different agent",
-                    updatedAt: new Date(),
+                    errorCode: "lock_released_on_reassignment",
+                    updatedAt: now,
                   })
                   .where(
-                    eq(
-                      agentWakeupRequests.id,
-                      activeExecutionRun.wakeupRequestId,
+                    and(
+                      eq(heartbeatRuns.id, reassignedRun.id),
+                      eq(heartbeatRuns.status, reassignedRun.status),
                     ),
-                  );
-              }
+                  )
+                  .returning();
+                if (rows.length > 0 && reassignedRun.wakeupRequestId) {
+                  await releaseTx
+                    .update(agentWakeupRequests)
+                    .set({
+                      status: "cancelled",
+                      finishedAt: now,
+                      error:
+                        "Execution lock released after issue reassigned to a different agent",
+                      updatedAt: now,
+                    })
+                    .where(
+                      eq(
+                        agentWakeupRequests.id,
+                        reassignedRun.wakeupRequestId,
+                      ),
+                    );
+                }
+                return rows;
+              },
+            );
+            if (cancelled.length > 0) {
+              cancelledRunsToEmit.push(cancelled[0]);
               activeExecutionRun = null;
             }
           }
@@ -3866,7 +4054,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"),
                 eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, issue.id),
               )).for("update");
-              if (currentRun) followUp = await withExternalAdmissionGuard(tx, agent.companyId, agentId,
+              if (currentRun) followUp = await withExternalAdmissionGuard(tx as never, agent.companyId, agentId,
                 () => (museFollowUp ? publishActiveMuseComment : publishActiveDotComment)(tx as unknown as Db, {
                   companyId: agent.companyId, agentId, bindingId, runId: currentRun.id,
                   issueId: issue.id, commentId: wakeCommentId,
@@ -4257,6 +4445,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : enrichedContextSnapshot,
               sessionIdBefore: explicitContinuation ? null : sessionBefore,
               continuationAttempt,
+              sessionResetEpoch: fence.sessionResetEpoch,
               ...(reconciledSourceRunId
                 ? { retryOfRunId: reconciledSourceRunId }
                 : {}),
@@ -4320,7 +4509,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // transitions to "running" — Fix A (lazy locking).
 
           return { kind: "queued" as const, run: newRun };
-        })
+        }, { prelockAgents })
         .catch((error) => {
           if (isExternalChatWaitAuthorizationContention(error))
             return { kind: "deferred" as const };
@@ -4432,39 +4621,92 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             coalescedTargetRun.status === "scheduled_retry",
         },
       );
-      const mergedRun = await db
-        .update(heartbeatRuns)
-        .set({
-          contextSnapshot: mergedContextSnapshot,
-          updatedAt: new Date(),
-        })
-        .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
-        .returning()
-        .then((rows) => rows[0] ?? coalescedTargetRun);
+      const mergedRun = await fencedTransaction(
+        db,
+        { companyId: agent.companyId, agentId },
+        async (tx) => {
+          const merged = await tx
+            .update(heartbeatRuns)
+            .set({
+              contextSnapshot: mergedContextSnapshot,
+              updatedAt: new Date(),
+            })
+            .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
+            .returning()
+            .then((rows) => rows[0] ?? coalescedTargetRun);
 
-      await db.insert(agentWakeupRequests).values({
-        ...durableReceiptFields,
-        companyId: agent.companyId,
-        agentId,
-        source,
-        triggerDetail,
-        reason,
-        payload,
-        status: "coalesced",
-        coalescedCount: 1,
-        requestedByActorType: opts.requestedByActorType ?? null,
-        requestedByActorId: opts.requestedByActorId ?? null,
-        idempotencyKey: opts.idempotencyKey ?? null,
-        runId: mergedRun.id,
-        finishedAt: new Date(),
-      });
+          await tx.insert(agentWakeupRequests).values({
+            ...durableReceiptFields,
+            companyId: agent.companyId,
+            agentId,
+            source,
+            triggerDetail,
+            reason,
+            payload,
+            status: "coalesced",
+            coalescedCount: 1,
+            requestedByActorType: opts.requestedByActorType ?? null,
+            requestedByActorId: opts.requestedByActorId ?? null,
+            idempotencyKey: opts.idempotencyKey ?? null,
+            runId: merged.id,
+            finishedAt: new Date(),
+          });
+          return merged;
+        },
+      );
       return mergedRun;
     }
 
-    const queueOutcome = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select id from agents where id = ${agentId} and company_id = ${agent.companyId} for update`,
+    const queueOutcome = await fencedTransaction(db, { companyId: agent.companyId, agentId }, async (tx, fence) => {
+      // A1: the pre-transaction invokability read may be stale relative to the
+      // authoritative row lock. Re-read and re-check status/lifecycle/version
+      // after acquiring the fence, before creating any run or wake row.
+      const [lockedAgent] = await tx
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, agentId), eq(agents.companyId, agent.companyId)))
+        .limit(1);
+      if (
+        !lockedAgent
+        || (fence.authoritative && (fence.terminatedAt !== null || lockedAgent.lifecycleVersion !== fence.lifecycleVersion))
+      ) {
+        if (caseRequest) return { kind: "skipped" as const };
+        throw conflict("Agent changed state while acquiring the session fence", {
+          status: lockedAgent?.status ?? null,
+          reason: "agent_state_changed",
+        });
+      }
+      const lockedInvokability = await getAgentInvokability(
+        isAgentAwaitingSetup(lockedAgent) ? { ...lockedAgent, status: "idle" } : lockedAgent,
+        tx,
       );
+      if (!lockedInvokability.invokable) {
+        if (caseRequest) return { kind: "skipped" as const };
+        if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
+          await tx.insert(agentWakeupRequests).values({
+            ...durableReceiptFields,
+            companyId: agent.companyId,
+            agentId,
+            source,
+            triggerDetail,
+            reason: "agent.not_invokable",
+            payload,
+            status: "skipped",
+            error: lockedInvokability.message,
+            requestedByActorType: opts.requestedByActorType ?? null,
+            requestedByActorId: opts.requestedByActorId ?? null,
+            idempotencyKey: opts.idempotencyKey ?? null,
+            finishedAt: new Date(),
+          });
+          return { kind: "skipped" as const };
+        }
+        throw conflict(lockedInvokability.message, {
+          status: lockedAgent.status,
+          reason: lockedInvokability.reason,
+          invalidOrgChain: lockedInvokability.invalidOrgChain,
+          ...lockedInvokability.details,
+        });
+      }
 
       const dailyCapBlock = await getHeartbeatDailyCapBlock(
         agent,
@@ -4541,6 +4783,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           contextSnapshot: enrichedContextSnapshot,
           sessionIdBefore: sessionBefore,
           continuationAttempt,
+          sessionResetEpoch: fence.sessionResetEpoch,
         })
         .returning()
         .then((rows) => rows[0]);

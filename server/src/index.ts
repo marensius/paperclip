@@ -1,3 +1,6 @@
+import { createFencedParticipantPool, ensureFencedParticipantAwareDb, verifyAndConfigureSharedFencedParticipantPool } from "./services/fenced-participant-pool.js";
+import { startApplicationInstanceHeartbeat } from "./services/application-instance-heartbeat.js";
+import { resolveMigrationConnectionString } from "./services/database-migration-role.js";
 import { installStdoutEpipeGuard } from "./stdout-epipe-guard.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
@@ -455,7 +458,22 @@ async function startServerWithDatabaseTeardown(
     | { mode: "embedded-postgres"; dataDir: string; port: number };
   assertCloudDatabaseContract();
   if (config.databaseUrl) {
-    const migrationUrl = config.databaseMigrationUrl ?? config.databaseUrl;
+    let migrationDecision: Awaited<ReturnType<typeof resolveMigrationConnectionString>> = null;
+    try {
+      migrationDecision = await resolveMigrationConnectionString({
+        databaseUrl: config.databaseUrl,
+        databaseMigrationUrl: config.databaseMigrationUrl,
+      });
+    } catch (error) {
+      // A connection-level probe failure is not a role verdict; the migration
+      // pipeline below reports the unreachable database. Fail-closed role
+      // rejections are application errors and propagate unchanged.
+      const code = (error as { code?: string })?.code;
+      if (!["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNRESET"].includes(code ?? "")) {
+        throw error;
+      }
+    }
+    const migrationUrl = migrationDecision?.migrationUrl ?? config.databaseUrl;
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
   
     db = createDb(config.databaseUrl);
@@ -674,13 +692,25 @@ async function startServerWithDatabaseTeardown(
   // Ends every pool this process opened. Used by the orderly shutdown path
   // (after the application services, before the embedded provider stops) and
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
+  const rawRuntimeDb = db;
   const closeDatabaseClients = async () => {
     setSentryRunLinkResolver(null);
-    const clients = pluginMigrationDb === db ? [db] : [db, pluginMigrationDb];
-    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5)]);
+    const clients = pluginMigrationDb === rawRuntimeDb ? [rawRuntimeDb] : [rawRuntimeDb, pluginMigrationDb];
+    await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(rawRuntimeDb, 5)]);
   };
   startupDatabase.close = closeDatabaseClients;
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
+  const configuredFencedParticipantPool = createFencedParticipantPool();
+  let fencedParticipantPoolReady = false;
+  if (configuredFencedParticipantPool) {
+    fencedParticipantPoolReady = await verifyAndConfigureSharedFencedParticipantPool(configuredFencedParticipantPool);
+    if (!fencedParticipantPoolReady) {
+      logger.error("Configured PAPERCLIP_FENCED_DATABASE_URL did not authenticate as paperclip_fenced; pool disabled and fence_support remains false");
+    }
+  }
+  if (configuredFencedParticipantPool && fencedParticipantPoolReady) {
+    db = ensureFencedParticipantAwareDb(db);
+  }
   
   // A claimed warm-pool stack may restart while its provider environment still
   // names the pool host. Restore the signed, durable identity before Better
@@ -2004,6 +2034,15 @@ async function startServerWithDatabaseTeardown(
     throw err;
   }
 
+  let applicationInstanceHeartbeat: ReturnType<typeof startApplicationInstanceHeartbeat> | null = null;
+  try {
+    applicationInstanceHeartbeat = startApplicationInstanceHeartbeat(db, {
+      instanceId: process.env.PAPERCLIP_INSTANCE_ID?.trim() || process.env.HOSTNAME?.trim() || undefined,
+      fenceSupport: fencedParticipantPoolReady,
+    });
+  } catch (err) {
+    logger.error({ err }, "application instance heartbeat is not running; version convergence will fail closed");
+  }
   markIdleStartupComplete({ scheduledBackups: config.databaseBackupEnabled });
   setStartupRecoveryPhase("ready");
   logger.info(`Server startup recovery complete on ${config.host}:${listenPort}`);
@@ -2062,6 +2101,7 @@ async function startServerWithDatabaseTeardown(
   ) => {
     await systemdNotify(["--stopping", `--status=Stopping after ${signal}`]);
     heartbeatSchedulerStopped = true;
+    await applicationInstanceHeartbeat?.stop().catch(() => undefined);
     clearInterval(skillVersionRetentionInterval);
     clearTimeout(skillVersionRetentionStartup);
     clearTimeout(skillVersionRetentionContinuation);

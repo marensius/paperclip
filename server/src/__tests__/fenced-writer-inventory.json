@@ -1,0 +1,572 @@
+{
+  "src/services/run-secret-redaction.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/human-directed-work.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests"
+    ]
+  },
+  "src/services/billing-reconciliation.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_runtime_state"
+    ]
+  },
+  "src/services/accounting-integrity.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_runtime_state",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/costs.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_runtime_state"
+    ]
+  },
+  "src/services/issues.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/legacy-controller-lease.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/agent-conversations.ts": {
+    "class": "fenced",
+    "ops": [
+      "delete:agent_task_sessions",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/activity.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/runner-goals.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_task_sessions",
+      "update:agent_task_sessions"
+    ]
+  },
+  "src/services/budget-reservations.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/issue-tree-control.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/agent-configuration.ts": {
+    "class": "fenced_by_caller",
+    "ops": [
+      "delete:agent_task_sessions",
+      "update:agent_runtime_state"
+    ]
+  },
+  "src/services/run-cost-accounting.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "insert:agent_runtime_state",
+      "update:agent_runtime_state",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/usage-receipts.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat-run-events.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/chat-completion-delivery.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/muse-assignment-follow-up.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/agent-deletion.ts": {
+    "class": "fenced",
+    "ops": [
+      "delete:agent_runtime_state",
+      "delete:agent_task_sessions",
+      "delete:agent_wakeup_requests",
+      "delete:heartbeat_runs"
+    ]
+  },
+  "src/services/run-identity.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/execution-recovery-resolution.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/dot-assignment-follow-up.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/run-trust-preset.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/task-retry.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/companies.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/preserved-result-finalization.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/workspace-recovery-backfill.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/company-deletion.ts": {
+    "class": "guarded_refusal",
+    "ops": [
+      "delete:agent_runtime_state",
+      "delete:agent_task_sessions",
+      "delete:agent_wakeup_requests",
+      "delete:heartbeat_runs"
+    ]
+  },
+  "src/services/execution-control-reconciliation.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/fresh-workspace-continuation.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/responsible-user-denial-run-outcomes.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/legacy-execution-recovery.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/execution-status-delivery.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/explicit-native-continuation.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/execution-wait.ts": {
+    "class": "fenced_by_caller",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/services/heartbeat.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/issue-title.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/paperclip-runner-tool-authority.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-failed-workspace-recovery.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/external-deliverable-publication.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-chat-review-presentation.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/status-decision-committer.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/prepare-native-run.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-cancellation-request.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-finalization-reconciler.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-review-dispatch.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-workspace-sync.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-workspace-export-retry.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-safe-replacement.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "insert:heartbeat_runs",
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-session-executor.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-workspace-finalization-ownership.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-run-finalizer.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-provider-capacity-retry.ts": {
+    "class": "fenced_by_caller",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "insert:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/continuation-contract.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-interaction-bridge.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-question-bridge.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-harness-backup-expiration.ts": {
+    "class": "fenced",
+    "ops": [
+      "delete:agent_task_sessions"
+    ]
+  },
+  "src/services/native-runtime/native-run-coordinator-store.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-workspace-owner-recovery.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/current-wake-comments.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/paperclip-control-plane-port.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-workspace-export-recovery.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/native-runtime/native-restart-recovery.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/runtime-services.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/run-output.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/run-lifecycle.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "insert:heartbeat_runs",
+      "update:agent_runtime_state",
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/guarded-session-reset.ts": {
+    "class": "fenced",
+    "ops": [
+      "delete:agent_task_sessions",
+      "update:agent_runtime_state"
+    ]
+  },
+  "src/services/heartbeat/execution-configuration.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/run-control.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/retries.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "insert:heartbeat_runs",
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/instruction-working-copy.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/recovery.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/case-handoff-lifecycle.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/run-state.ts": {
+    "class": "fenced",
+    "ops": [
+      "delete:agent_task_sessions",
+      "insert:agent_runtime_state",
+      "insert:agent_task_sessions",
+      "update:agent_runtime_state",
+      "update:agent_task_sessions"
+    ]
+  },
+  "src/services/heartbeat/run-completion.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/runtime-selection.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/workspace-preparation.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/queue.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "insert:heartbeat_runs",
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/heartbeat/runtime-execution.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/grok-bot/workspace-inspection.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/recovery/service.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "insert:heartbeat_runs",
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/services/chat-channels/slack/session-stop.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests"
+    ]
+  },
+  "src/routes/issues.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/modules/wake-queue/adapters/queued-comment-postgres.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/modules/wake-queue/adapters/postgres.ts": {
+    "class": "fenced",
+    "ops": [
+      "insert:agent_wakeup_requests",
+      "insert:heartbeat_runs",
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/modules/active-run-watchdog/adapters/postgres.ts": {
+    "class": "wrapper_or_benign",
+    "ops": [
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  },
+  "src/modules/run-dispatch/adapters/postgres.ts": {
+    "class": "fenced",
+    "ops": [
+      "update:agent_wakeup_requests",
+      "update:heartbeat_runs"
+    ]
+  }
+}

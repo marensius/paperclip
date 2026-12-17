@@ -21,6 +21,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
+import { acquireAgentSessionFenceLock, getSharedFencedParticipantPool } from "../fenced-participant-pool.js";
 
 export const GUARDED_SESSION_RESET_AGENT_ID = "b52dd0c8-3b5d-4979-813c-816b51203b3d";
 export const GUARDED_SESSION_RESET_ADAPTER_TYPE = "opencode_local";
@@ -124,6 +125,8 @@ let defaultFencedDb: { url: string; db: Db } | null = null;
 
 function resolveFencedDb(options: GuardedSessionResetOptions): Db {
   if (options.fencedDb) return options.fencedDb;
+  const shared = getSharedFencedParticipantPool();
+  if (shared) return shared.db;
   const url = process.env.PAPERCLIP_FENCED_DATABASE_URL?.trim();
   if (!url) {
     failure(
@@ -393,6 +396,7 @@ export function createGuardedSessionResetService(
         await tx.execute(sql`set local statement_timeout = '30s'`);
 
         await assertFencedSession(tx);
+        await acquireAgentSessionFenceLock(tx as unknown as Db, input.companyId, input.agentId);
 
         const agent = await tx
           .select({

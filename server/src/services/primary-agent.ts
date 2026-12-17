@@ -4,6 +4,7 @@ import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { resourceMembershipService } from "./resource-memberships.js";
+import { activeFencedTransactionFor, fencedClearPrimaryAgentUserIds } from "./fenced-config-db.js";
 
 const preferenceWhere = (companyId: string, userId: string) => and(
   eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
@@ -27,6 +28,17 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
 
 /** Keep initialization sticky when the primary leaves or is terminated. */
 export async function clearPrimaryAgent(db: Db, companyId: string, agentId: string, userId?: string) {
+  if (activeFencedTransactionFor(db)) {
+    const userIds = await fencedClearPrimaryAgentUserIds(db, companyId, agentId);
+    const filtered = userId ? userIds.filter((id) => id === userId) : userIds;
+    for (const clearedUserId of filtered) {
+      await persistActivity(db, {
+        companyId, actorType: "system", actorId: "primary-agent-lifecycle", action: "primary_agent.cleared",
+        entityType: "user_preference", entityId: clearedUserId,
+      });
+    }
+    return filtered.map((clearedUserId) => ({ userId: clearedUserId }));
+  }
   const rows = await db.update(userCompanyPreferences).set({
     primaryAgentId: null, updatedAt: new Date(),
   }).where(and(

@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../fenced-participant-pool.js";
 import type { WorkspaceWorkers } from "../plugin-workspaces.js";
 import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
@@ -2019,7 +2020,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         });
         continue;
       }
-      const cleared = await db.transaction(async tx => {
+      const cleared = await fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async tx => {
         const cleared = await tx
           .update(heartbeatRuns)
           .set({

@@ -60,14 +60,20 @@ export async function readNativeBoardResponseWaitOrigin(
   binding: Binding,
   locked = false,
 ): Promise<NativeBoardResponseWaitOrigin | null> {
-  const query = db
-    .select({
-      run: heartbeatRuns,
-      wake: agentWakeupRequests,
-      result: nativeRunResults,
-      contract: completionContracts,
-    })
-    .from(heartbeatRuns)
+  let row: {
+    run: typeof heartbeatRuns.$inferSelect;
+    wake: typeof agentWakeupRequests.$inferSelect;
+    result: typeof nativeRunResults.$inferSelect;
+    contract: typeof completionContracts.$inferSelect;
+  } | null = null;
+  if (locked) {
+    const query = db
+      .select({
+        run: heartbeatRuns,
+        wake: agentWakeupRequests,
+        result: nativeRunResults,
+      })
+      .from(heartbeatRuns)
     .innerJoin(
       agentWakeupRequests,
       and(
@@ -102,14 +108,6 @@ export async function readNativeBoardResponseWaitOrigin(
         eq(nativeRunResults.schemaStatus, "accepted"),
       ),
     )
-    .innerJoin(
-      completionContracts,
-      and(
-        eq(completionContracts.id, heartbeatRuns.completionContractId),
-        eq(completionContracts.companyId, binding.companyId),
-        eq(completionContracts.issueId, binding.issueId),
-      ),
-    )
     .where(
       and(
         eq(heartbeatRuns.id, binding.runId),
@@ -120,12 +118,89 @@ export async function readNativeBoardResponseWaitOrigin(
       ),
     )
     .limit(1);
-  const [row] = await (locked ? query.for("share", { noWait: true }) : query);
-  if (
-    !row ||
-    !row.wake.requestedByActorId ||
-    row.contract.canonicalSha256 !== row.run.completionContractSha256
-  )
+    const [lockedRow] = await query.for("share", { noWait: true });
+    if (!lockedRow?.wake.requestedByActorId || !lockedRow.run.completionContractId)
+      return null;
+    // Completion contracts are immutable after insert; read without a row lock
+    // so the fenced participant role does not need UPDATE privilege on them.
+    const [contract] = await db
+      .select()
+      .from(completionContracts)
+      .where(
+        and(
+          eq(completionContracts.id, lockedRow.run.completionContractId),
+          eq(completionContracts.companyId, binding.companyId),
+          eq(completionContracts.issueId, binding.issueId),
+        ),
+      )
+      .limit(1);
+    if (!contract || contract.canonicalSha256 !== lockedRow.run.completionContractSha256)
+      return null;
+    row = { ...lockedRow, contract };
+  } else {
+    const query = db
+      .select({
+        run: heartbeatRuns,
+        wake: agentWakeupRequests,
+        result: nativeRunResults,
+        contract: completionContracts,
+      })
+      .from(heartbeatRuns)
+      .innerJoin(
+        agentWakeupRequests,
+        and(
+          eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+          eq(agentWakeupRequests.companyId, binding.companyId),
+          eq(agentWakeupRequests.agentId, binding.agentId),
+          eq(agentWakeupRequests.runId, binding.runId),
+          eq(agentWakeupRequests.source, "automation"),
+          inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment"]),
+          eq(agentWakeupRequests.requestedByActorType, "user"),
+        ),
+      )
+      .innerJoin(
+        nativeRunFinalizations,
+        and(
+          eq(nativeRunFinalizations.runId, binding.runId),
+          eq(nativeRunFinalizations.companyId, binding.companyId),
+          eq(nativeRunFinalizations.issueId, binding.issueId),
+        ),
+      )
+      .innerJoin(
+        nativeRunResults,
+        and(
+          eq(nativeRunResults.id, nativeRunFinalizations.resultId),
+          eq(nativeRunResults.runId, binding.runId),
+          eq(nativeRunResults.companyId, binding.companyId),
+          eq(nativeRunResults.issueId, binding.issueId),
+          eq(nativeRunResults.completionContractId, heartbeatRuns.completionContractId),
+          eq(nativeRunResults.schemaStatus, "accepted"),
+        ),
+      )
+      .innerJoin(
+        completionContracts,
+        and(
+          eq(completionContracts.id, heartbeatRuns.completionContractId),
+          eq(completionContracts.companyId, binding.companyId),
+          eq(completionContracts.issueId, binding.issueId),
+        ),
+      )
+      .where(
+        and(
+          eq(heartbeatRuns.id, binding.runId),
+          eq(heartbeatRuns.companyId, binding.companyId),
+          eq(heartbeatRuns.agentId, binding.agentId),
+          eq(heartbeatRuns.nativeIssueId, binding.issueId),
+          eq(heartbeatRuns.runtimeMode, "native"),
+        ),
+      )
+      .limit(1);
+    const [result] = await query;
+    if (!result || !result.wake.requestedByActorId || result.contract.canonicalSha256 !== result.run.completionContractSha256)
+      return null;
+    row = result;
+  }
+  if (!row || !row.wake.requestedByActorId || row.contract.canonicalSha256 !== row.run.completionContractSha256)
     return null;
   const payload = record(row.wake.payload);
   if (

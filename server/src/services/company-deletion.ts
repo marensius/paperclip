@@ -2,13 +2,15 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { agentObservabilityService } from "./agent-observability.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import type { Db } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { conflict } from "../errors.js";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
 import {
   companies,
   agents,
+  agentSessionFenceCutovers,
   companyLogos,
   assets,
   agentApiKeys,
@@ -47,6 +49,30 @@ import {
 } from "@paperclipai/db";
 
 export async function deleteCompany(db: Db, id: string) {
+  // S7: protected queue/session/runtime rows belong to individual agents. A
+  // capability is bound to one (company, agent) fence, so company-wide bulk
+  // deletion is refused once any agent is enforced instead of granting the
+  // fenced role broad delete privileges across every company table.
+  const [enforcedAgent] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(
+      eq(agents.companyId, id),
+      or(
+        eq(agents.sessionWriteGuard, "enforced"),
+        sql`exists (
+          select 1 from ${agentSessionFenceCutovers} c
+          where c.company_id = ${id}::uuid and c.agent_id = ${agents.id} and c.enforced_at is not null
+        )`,
+      ),
+    ))
+    .limit(1);
+  if (enforcedAgent) {
+    throw conflict(
+      "Company deletion is blocked while an agent execution fence is enforced; purge agents individually under the fenced path first.",
+      { code: "company_deletion_blocked_by_enforced_fence", agentId: enforcedAgent.id },
+    );
+  }
   const lifecycle = createAgentLifecycle(db);
   const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
   for (const agent of companyAgents) {

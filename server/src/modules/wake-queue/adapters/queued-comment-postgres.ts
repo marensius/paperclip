@@ -1,3 +1,4 @@
+import { fencedTransaction } from "../../../services/fenced-participant-pool.js";
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
@@ -207,8 +208,14 @@ function buildTransaction(tx: Db, companyId: string, deps: QueuedCommentQueuePos
 export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQueuePostgresAdapterDeps): QueuedCommentIssueLockWriter {
   return {
     async withLockedQueue(input, fn) {
-      return db.transaction(async (rawTx) => {
-        const tx = rawTx as unknown as Db;
+      const [wakeMeta] = await db
+        .select({ agentId: agentWakeupRequests.agentId })
+        .from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.issue.companyId)))
+        .limit(1);
+      const fenceAgentId = wakeMeta?.agentId ?? input.issue.assigneeAgentId ?? null;
+      const runLocked = async (rawTx: Db) => {
+        const tx = rawTx;
         const companyId = input.issue.companyId;
 
         await tx
@@ -307,7 +314,12 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
 
         const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue };
         return fn(locked, transaction);
-      });
+      };
+      if (fenceAgentId) {
+        return fencedTransaction(db, { companyId: input.issue.companyId, agentId: fenceAgentId }, async (tx) =>
+          runLocked(tx as unknown as Db));
+      }
+      return db.transaction(async (rawTx) => runLocked(rawTx as unknown as Db));
     },
   };
 }

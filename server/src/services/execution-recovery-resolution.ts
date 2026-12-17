@@ -28,6 +28,7 @@ import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
+import { fencedTransaction } from "./fenced-participant-pool.js";
 
 /** An operator records observed outcomes; this is not permission to blindly retry. */
 export async function validateExecutionReconciliation(input: {
@@ -310,7 +311,7 @@ export async function deliverReconciledExecutions(
         },
       });
       if (run)
-        await db.transaction(async (tx) => {
+        await fencedTransaction(db, { companyId: action.companyId, agentId: action.returnOwnerAgentId! }, async (tx) => {
           await tx
             .update(heartbeatRuns)
             .set({ retryOfRunId: decision.runId })

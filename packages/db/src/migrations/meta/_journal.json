@@ -2619,6 +2619,13 @@
       "when": 1797314400433,
       "tag": "0375_quick_payback",
       "breakpoints": true
+    },
+    {
+      "idx": 376,
+      "version": "7",
+      "when": 1797350000000,
+      "tag": "0376_fenced_participant_grants",
+      "breakpoints": true
     }
   ]
 }

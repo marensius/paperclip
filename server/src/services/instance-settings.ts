@@ -38,6 +38,7 @@ import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { forbidden } from "../errors.js";
+import { activeFencedTransactionFor, fencedInstanceSettingsRead } from "./fenced-config-db.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
 const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
@@ -481,6 +482,12 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
       updatedAt: row.updatedAt,
     } as InstanceSettings;
   }
+  async function readFencedSettings(): Promise<{ general: unknown; experimental: unknown } | null> {
+    const active = activeFencedTransactionFor(db);
+    if (!active) return null;
+    return fencedInstanceSettingsRead(active.tx, active.fence.companyId, active.fence.agentId);
+  }
+
   async function getOrCreateRow(runner: InstanceSettingsWriteDb = db) {
     const existing = await runner
       .select()
@@ -549,11 +556,15 @@ export function instanceSettingsService(db: Db, options: InstanceSettingsService
     getGeneral: async (
       readOptions?: { db?: InstanceSettingsWriteDb },
     ): Promise<InstanceGeneralSettings> => {
+      const fenced = await readFencedSettings();
+      if (fenced) return toGeneralView(fenced.general);
       const row = await getOrCreateRow(readOptions?.db);
       return toGeneralView(row.general);
     },
 
     getExperimental: async (): Promise<InstanceExperimentalSettingsWithManaged> => {
+      const fenced = await readFencedSettings();
+      if (fenced) return toExperimentalView(fenced.experimental);
       const row = await getOrCreateRow();
       return toExperimentalView(row.experimental);
     },

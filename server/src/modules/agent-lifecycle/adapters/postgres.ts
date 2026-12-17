@@ -6,6 +6,7 @@ import { AgentLifecycleConflict, compatibilityStatus, isLifecycleWorkPending, tr
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
 
+
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
 }
@@ -80,7 +81,11 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     updatedAt: new Date(),
   }).where(eq(agents.id, agent.id)).returning();
   if (next === "terminating" || next === "rejected") {
-    await tx.update(agentApiKeys).set({ revokedAt: new Date() }).where(eq(agentApiKeys.agentId, agent.id));
+    if (effects.revokeAgentApiKeys) {
+      await effects.revokeAgentApiKeys(tx, agent.companyId, agent.id);
+    } else {
+      await tx.update(agentApiKeys).set({ revokedAt: new Date() }).where(eq(agentApiKeys.agentId, agent.id));
+    }
     await effects.clearPrimary(tx, agent.companyId, agent.id);
   }
   if (command === "approve") await effects.recordCreation(tx, agent.companyId, agent.id);
@@ -124,7 +129,7 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
         const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update", command === "reconcile" ? { skipLocked: true } : undefined);
         if (!agent) return null;
         return changeLockedAgent(tx, effects, agent, command, options);
-      });
+      }, { fence: { companyId: existing.companyId, agentId: id } });
     },
     async claim(id, owner, now) {
       const [agent] = await db.update(agents).set({

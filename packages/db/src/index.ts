@@ -1,5 +1,7 @@
 export {
   createDb,
+  adoptDatabaseClientIdentity,
+  resolveDatabaseClientIdentity,
   withDedicatedDbConnection,
   livenessDb,
   closeLivenessDb,
@@ -8,6 +10,8 @@ export {
   ensurePostgresDatabase,
   resetPostgresDatabase,
   inspectMigrations,
+  inspectDatabaseRole,
+  type DatabaseRoleAttributes,
   applyPendingMigrations,
   reconcilePendingMigrationHistory,
   type MigrationState,

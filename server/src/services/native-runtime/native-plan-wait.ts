@@ -178,22 +178,43 @@ export async function readNativePlanWait(db: Db, binding: Binding, locked = fals
 // Historical profile validation is available only after the committed-receipt
 // query below establishes its scoped authority. New wait callers cannot select it.
 async function readPlanWaitProof(db: Db, binding: Binding, locked: boolean, committedSource?: NativePlanWaitSource, format: PlanWaitReceiptFormat = PLAN_WAIT_RECEIPT) {
-  const q = db.select({ run: heartbeatRuns, contract: completionContracts }).from(heartbeatRuns)
-    .innerJoin(completionContracts, and(eq(completionContracts.id, heartbeatRuns.completionContractId), eq(completionContracts.companyId, binding.companyId), eq(completionContracts.issueId, binding.issueId)))
-    .innerJoin(issues, and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId), eq(issues.assigneeAgentId, binding.agentId)))
-    .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId))).limit(1);
-  const [row] = await (locked ? q.for("share", { noWait: true }) : q);
-  if (!row) return null;
+  let row: { run: typeof heartbeatRuns.$inferSelect; contract: typeof completionContracts.$inferSelect } | null = null;
+  if (locked) {
+    // The fenced role can lock the run and issue but has read-only access to
+    // immutable completion contracts; read the contract after the run lock
+    // without requesting UPDATE-backed row-lock privilege on that table.
+    const q = db.select({ run: heartbeatRuns }).from(heartbeatRuns)
+      .innerJoin(issues, and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId), eq(issues.assigneeAgentId, binding.agentId)))
+      .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId))).limit(1);
+    const [runRow] = await q.for("share", { noWait: true });
+    if (!runRow?.run.completionContractId) return null;
+    const [contract] = await db.select().from(completionContracts)
+      .where(and(eq(completionContracts.id, runRow.run.completionContractId), eq(completionContracts.companyId, binding.companyId), eq(completionContracts.issueId, binding.issueId)))
+      .limit(1);
+    if (!contract) return null;
+    row = { run: runRow.run, contract };
+  } else {
+    const q = db.select({ run: heartbeatRuns, contract: completionContracts }).from(heartbeatRuns)
+      .innerJoin(completionContracts, and(eq(completionContracts.id, heartbeatRuns.completionContractId), eq(completionContracts.companyId, binding.companyId), eq(completionContracts.issueId, binding.issueId)))
+      .innerJoin(issues, and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId), eq(issues.assigneeAgentId, binding.agentId)))
+      .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId))).limit(1);
+    const [result] = await q;
+    if (!result) return null;
+    row = result;
+  }
   const provider = record(record(record(row.run.runnerProfileJson).nativeExecutionInput).provider);
   if (!nativeProviderLifecycle(provider)?.planWait.admits(provider, { committed: committedSource !== undefined, legacy: format.legacy })) return null;
   const eventTypes = isHistoricalUnboundWait(committedSource, format) ? LEGACY_EVENT_TYPES : EVENT_TYPES;
   const eventLimit = MAX_CONTROL_EVENTS + (isHistoricalUnboundWait(committedSource, format) ? 0 : MAX_PROGRESS_EVENTS) + 1;
   const eqs = db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, binding.runId), inArray(heartbeatRunEvents.eventType, eventTypes))).orderBy(asc(heartbeatRunEvents.seq)).limit(eventLimit);
-  const events = await (locked ? eqs.for("share", { noWait: true }) : eqs);
+  // Run events and response deliveries are append-only/immutable evidence; the
+  // issue and run rows are locked above, and the fenced role holds SELECT/INSERT
+  // but not UPDATE on these tables, so do not request UPDATE-backed row locks.
+  const events = await eqs;
   const iq = db.select({ interaction: issueThreadInteractions, delivery: issueQuestionResponseDeliveries }).from(issueThreadInteractions)
     .innerJoin(issueQuestionResponseDeliveries, eq(issueQuestionResponseDeliveries.interactionId, issueThreadInteractions.id))
     .where(and(eq(issueThreadInteractions.companyId, binding.companyId), eq(issueThreadInteractions.issueId, binding.issueId), eq(issueThreadInteractions.sourceRunId, binding.runId))).limit(101);
-  const interactions = await (locked ? iq.for("share", { noWait: true }) : iq);
+  const interactions = await iq;
   if (interactions.length > 100) return null;
   return planWaitFromFacts({ binding, ...row, events, interactions }, committedSource, format);
 }

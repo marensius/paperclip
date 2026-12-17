@@ -4,19 +4,27 @@ import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withBudgetSpan } from "./budget-tracing.js";
+import { fencedTransaction, type FenceTarget } from "./fenced-participant-pool.js";
 
 /** Serialize ledger and budget mutations in one company. Always acquire this
  * before locking a run or a policy, so concurrent writers use one lock order.
  * NO KEY UPDATE permits FK KEY SHARE locks held by recovery callers. */
-export async function withAccountingTransaction<T>(db: Db, companyId: string, work: (tx: Db, publications: ActivityPublication[]) => Promise<T>): Promise<T> {
+export async function withAccountingTransaction<T>(
+  db: Db,
+  companyId: string,
+  work: (tx: Db, publications: ActivityPublication[]) => Promise<T>,
+  options?: { fence?: FenceTarget },
+): Promise<T> {
   const publications: ActivityPublication[] = [];
-  const result = await withBudgetSpan("budget.accounting.transaction", () => db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
+  const runInTransaction = async (tx: Db) => {
     const [company] = await withBudgetSpan("budget.accounting.lock_wait", () => tx.select({ id: companies.id }).from(companies)
       .where(eq(companies.id, companyId)).for("no key update"));
     if (!company) throw notFound("Company not found");
     return work(tx, publications);
-  }));
+  };
+  const result = await withBudgetSpan("budget.accounting.transaction", () => options?.fence
+    ? fencedTransaction(db, options.fence, async (tx) => runInTransaction(tx))
+    : db.transaction(async (transaction) => runInTransaction(transaction as unknown as Db)));
   publishAccountingActivities(companyId, publications);
   return result;
 }

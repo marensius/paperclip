@@ -13,6 +13,7 @@ import { unreconciledNativeExportPredicate } from "./native-runtime/native-works
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { hasVerifiedWorkspaceRepair, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
+import { activeFencedTransactionFor, fencedChatConnectionBinding } from "./fenced-config-db.js";
 
 export async function hasPendingRunCleanup(db: Db, companyId: string, runId: string): Promise<boolean> {
   const [state] = await db.execute<{ pending: boolean }>(sql`SELECT
@@ -145,16 +146,35 @@ export async function getExecutionBlocker(db: Db, companyId: string, issueId: st
     : cancellation?.reason ?? (run?.status === "cancelled"
       ? "Execution was cancelled; its source was not recorded."
       : run?.error);
-  const [chatBinding] = eligibleContinuation || canRetry ? await db.select({
-    state: chatConversations.state, endpointStatus: chatEndpoints.status,
-    connectionStatus: toolConnections.status, connectionEnabled: toolConnections.enabled,
-  }).from(chatConversations).leftJoin(chatEndpoints, and(
-    eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, chatConversations.endpointId),
-  )).leftJoin(toolConnections, and(
-    eq(toolConnections.companyId, companyId), eq(toolConnections.id, chatEndpoints.connectionId),
-  )).where(and(
-    eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId),
-  )).limit(1) : [];
+  let chatBinding: {
+    state: string;
+    endpointStatus: string | null;
+    connectionStatus: string | null;
+    connectionEnabled: boolean | null;
+  } | null = null;
+  if (eligibleContinuation || canRetry) {
+    const activeFence = activeFencedTransactionFor(db);
+    if (activeFence) {
+      chatBinding = await fencedChatConnectionBinding(
+        activeFence.tx,
+        activeFence.fence.companyId,
+        activeFence.fence.agentId,
+        issueId,
+      );
+    } else {
+      const [row] = await db.select({
+        state: chatConversations.state, endpointStatus: chatEndpoints.status,
+        connectionStatus: toolConnections.status, connectionEnabled: toolConnections.enabled,
+      }).from(chatConversations).leftJoin(chatEndpoints, and(
+        eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, chatConversations.endpointId),
+      )).leftJoin(toolConnections, and(
+        eq(toolConnections.companyId, companyId), eq(toolConnections.id, chatEndpoints.connectionId),
+      )).where(and(
+        eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId),
+      )).limit(1);
+      chatBinding = row ?? null;
+    }
+  }
   let nextAction = action.nextAction;
   if (canRetry && !eligibleContinuation) nextAction += " Try again or send a new message to continue once the previous execution has stopped.";
   if (chatBinding && !restoreHold) {

@@ -1,17 +1,19 @@
 import { logger } from "../middleware/logger.js";
-import type { Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { agentApiKeys, type Db } from "@paperclipai/db";
 import * as lifecycle from "../modules/agent-lifecycle/index.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } from "./budgets.js";
 import { recordAgentStatusEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
-import { deleteAgentDependencies } from "./agent-deletion.js";
-import { prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
+import { assertAgentPurgePreflight, deleteAgentDependencies, deleteAgentProtectedDependenciesFenced } from "./agent-deletion.js";
+import { prepareAgentConfiguration, completeAgentConfiguration, clearAgentExecutionStateForConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fenceActiveCompanyAgentStopsInTransaction as fenceActiveCompanyStops } from "../modules/agent-lifecycle/index.js";
 import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
 import { trackIdleWork } from "./task-admission.js";
+import { activeFencedTransactionFor, fencedRevokeAgentApiKeys } from "./fenced-config-db.js";
 
 export { scheduleAgentLifecycle, processAgentLifecycle } from "../modules/agent-lifecycle/index.js";
 export type { LifecycleDriver, LifecycleAgent } from "../modules/agent-lifecycle/index.js";
@@ -25,6 +27,9 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     },
     transaction: withAccountingTransaction,
     deleteDependencies: deleteAgentDependencies,
+    deleteProtectedDependencies: deleteAgentProtectedDependenciesFenced,
+    assertPurgePreflight: assertAgentPurgePreflight,
+    clearExecutionState: clearAgentExecutionStateForConfiguration,
     policyBlocks,
     setAgentBudget: (db, publications, companyId, agentId, amount, userId, isActive) =>
       budgetServiceInTransaction(db, publications).upsertPolicy(companyId, {
@@ -33,6 +38,13 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     recordCreation: (db, companyId, agentId) => recordResourceCreationEvent(db, companyId, "agent", agentId),
     recordStatus: recordAgentStatusEvent,
     clearPrimary: clearPrimaryAgent,
+    revokeAgentApiKeys: async (db, companyId, agentId) => {
+      if (activeFencedTransactionFor(db)) {
+        await fencedRevokeAgentApiKeys(db, companyId, agentId);
+        return;
+      }
+      await db.update(agentApiKeys).set({ revokedAt: new Date() }).where(eq(agentApiKeys.agentId, agentId));
+    },
     prepareConfiguration: prepareAgentConfiguration,
     completeConfiguration: completeAgentConfiguration,
     prepareHire: prepareAgentHire,

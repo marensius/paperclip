@@ -24,6 +24,7 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import type { IssuePostCommitAction } from "./issues.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
+import { fencedTransaction } from "./fenced-participant-pool.js";
 
 type IssueRow = typeof issues.$inferSelect;
 type HoldRow = typeof issueTreeHolds.$inferSelect;
@@ -1178,14 +1179,9 @@ export function issueTreeControlService(db: Db) {
     const issueIds = treeIssues.map((issue) => issue.id);
     if (issueIds.length === 0) return [];
     const now = new Date();
-    return db
-      .update(agentWakeupRequests)
-      .set({
-        status: "cancelled",
-        finishedAt: now,
-        error: reason,
-        updatedAt: now,
-      })
+    const agentRows = await db
+      .selectDistinct({ agentId: agentWakeupRequests.agentId })
+      .from(agentWakeupRequests)
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
@@ -1193,13 +1189,42 @@ export function issueTreeControlService(db: Db) {
           isNull(agentWakeupRequests.runId),
           inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
         ),
-      )
-      .returning({
-        id: agentWakeupRequests.id,
-        agentId: agentWakeupRequests.agentId,
-        reason: agentWakeupRequests.reason,
-        payload: agentWakeupRequests.payload,
-      });
+      );
+    const cancelled: Array<{
+      id: string;
+      agentId: string;
+      reason: string | null;
+      payload: unknown;
+    }> = [];
+    for (const { agentId } of agentRows) {
+      const rows = await fencedTransaction(db, { companyId, agentId }, (tx) =>
+        tx
+          .update(agentWakeupRequests)
+          .set({
+            status: "cancelled",
+            finishedAt: now,
+            error: reason,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, companyId),
+              eq(agentWakeupRequests.agentId, agentId),
+              inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
+              isNull(agentWakeupRequests.runId),
+              inArray(sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`, issueIds),
+            ),
+          )
+          .returning({
+            id: agentWakeupRequests.id,
+            agentId: agentWakeupRequests.agentId,
+            reason: agentWakeupRequests.reason,
+            payload: agentWakeupRequests.payload,
+          }),
+      );
+      cancelled.push(...rows);
+    }
+    return cancelled;
   }
 
   return {

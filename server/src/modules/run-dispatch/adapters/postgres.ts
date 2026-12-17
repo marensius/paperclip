@@ -1,3 +1,5 @@
+import { fencedTransaction, getActiveFencedTransaction, isRunEpochStale } from "../../../services/fenced-participant-pool.js";
+import { activeFencedTransactionFor, fencedRearmConnectionIntentDelivery } from "../../../services/fenced-config-db.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
@@ -210,11 +212,12 @@ export function createPostgresRunDispatchAdapter(
     // that owns the issue lock and is waiting for the run.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const hint = await db
-        .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+        .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId })
         .from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
         .then((rows) => rows[0] ?? null);
       if (!hint) return onMissing();
+      const fenceTarget = { companyId: input.companyId, agentId: hint.agentId };
       // Already-admitted ordinary work owes the budget/run gate, not another
       // continuation or chat-control issue lock. Its authority is captured on
       // the run and reservation; protected recovery retains its admission.
@@ -252,8 +255,8 @@ export function createPostgresRunDispatchAdapter(
         return { kind: "value" as const, value: await operation(typedTx, run, publications) };
       };
       const result: { kind: "missing" | "retry" } | { kind: "value"; value: T } = mode === "accounting"
-        ? await withAccountingTransaction(db, input.companyId, locked)
-        : await db.transaction(tx => locked(tx as unknown as Db, []));
+        ? await withAccountingTransaction(db, input.companyId, locked, { fence: fenceTarget })
+        : await fencedTransaction(db, fenceTarget, async (tx) => locked(tx, []));
 
       if (result.kind === "missing") return onMissing();
       if (result.kind === "value") return result.value;
@@ -790,6 +793,28 @@ export function createPostgresRunDispatchAdapter(
       ) {
         return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
+      const activeFence = getActiveFencedTransaction()?.fence;
+      if (activeFence && isRunEpochStale(run.sessionResetEpoch, activeFence)) {
+        const cancelled = await cancelSuppressedRetryInTx(tx as unknown as Db, {
+          runId: input.runId,
+          companyId: input.companyId,
+          now,
+          reason: "Scheduled retry suppressed because its run epoch predates the agent session reset epoch",
+          errorCode: "agent_not_invokable",
+          issueId: readNonEmptyString(parseObject(run.contextSnapshot).issueId),
+          details: { agentId: run.agentId, errorCode: "stale_after_session_reset" },
+        });
+        return cancelled.applied
+          ? {
+              outcome: {
+                outcome: "gate_suppressed" as const,
+                reason: "Scheduled retry suppressed because its run epoch predates the agent session reset epoch",
+                errorCode: "agent_not_invokable" as const,
+              },
+              telemetryRun: cancelled.run,
+            }
+          : { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+      }
       const factsResult = await loadGateFacts(
         {
           runId: run.id,
@@ -966,10 +991,21 @@ export function createPostgresRunDispatchAdapter(
         // The partial wake-key uniqueness fence permits another delivery after
         // this skipped receipt. Rearm atomically so restored access or a later
         // answer can resume the untouched request after a restart.
-        await tx.update(connectionIntentDeliveries).set({ deliveredAt: null, nextAttemptAt: now }).where(and(
-          eq(connectionIntentDeliveries.companyId, row.companyId),
-          eq(connectionIntentDeliveries.interactionId, context.interactionId),
-        ));
+        const activeFence = activeFencedTransactionFor(tx as unknown as Db);
+        if (activeFence) {
+          await fencedRearmConnectionIntentDelivery(
+            activeFence.tx,
+            activeFence.fence.companyId,
+            activeFence.fence.agentId,
+            context.interactionId,
+            now,
+          );
+        } else {
+          await tx.update(connectionIntentDeliveries).set({ deliveredAt: null, nextAttemptAt: now }).where(and(
+            eq(connectionIntentDeliveries.companyId, row.companyId),
+            eq(connectionIntentDeliveries.interactionId, context.interactionId),
+          ));
+        }
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
       }
 
@@ -1116,6 +1152,53 @@ export function createPostgresRunDispatchAdapter(
   ): Promise<CancelStaleQueuedRunOutcome> {
     const cancelLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
+      const activeFence = getActiveFencedTransaction()?.fence;
+      if (activeFence && isRunEpochStale(run.sessionResetEpoch, activeFence)) {
+        const now = input.now ?? new Date();
+        const reason = "Run epoch is older than the agent session reset epoch.";
+        const [row] = await tx
+          .update(heartbeatRuns)
+          .set({
+            status: "cancelled",
+            finishedAt: now,
+            error: reason,
+            errorCode: "stale_after_session_reset",
+            updatedAt: now,
+          })
+          .where(and(
+            eq(heartbeatRuns.id, run.id),
+            eq(heartbeatRuns.companyId, run.companyId),
+            eq(heartbeatRuns.status, input.expectedStatus),
+          ))
+          .returning();
+        if (!row) return { outcome: "lost_race" as const };
+        if (row.wakeupRequestId) {
+          await tx
+            .update(agentWakeupRequests)
+            .set({ status: "skipped", finishedAt: now, error: reason, updatedAt: now })
+            .where(and(
+              eq(agentWakeupRequests.id, row.wakeupRequestId),
+              eq(agentWakeupRequests.companyId, row.companyId),
+            ));
+        }
+        const staleIssueId = readNonEmptyString(parseObject(row.contextSnapshot).issueId);
+        if (staleIssueId) {
+          await tx
+            .update(issues)
+            .set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+            .where(and(
+              eq(issues.companyId, row.companyId),
+              eq(issues.id, staleIssueId),
+              eq(issues.executionRunId, row.id),
+            ));
+        }
+        return {
+          outcome: "cancelled" as const,
+          reason,
+          errorCode: "stale_after_session_reset" as const,
+          postCommitEffects: [statusEffect(row, input.expectedStatus)],
+        };
+      }
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
       if (!decision.stale || !issueId) {
         if (input.expectedStatus === "queued" && facts?.isInteractionWake) {

@@ -24,6 +24,13 @@ export function installDatabaseWorkSignals<T extends Connection>(db: T, owner?: 
   return db;
 }
 
+/** Share a root client's work-signal scope with a facade/proxy over the same pool. */
+export function adoptDatabaseWorkSignals<T extends Connection>(connection: T, owner: object): T {
+  const context = contexts.get(owner);
+  if (context) contexts.set(connection, context);
+  return connection;
+}
+
 function install(connection: Connection, context: Context) {
   contexts.set(connection, context);
   const transaction = connection.transaction;

@@ -1,3 +1,4 @@
+import { fencedTransaction } from "./fenced-participant-pool.js";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@paperclipai/shared";
 import {
   persistActivity,
@@ -124,7 +125,7 @@ export async function prepareConversationTurn(
   const issueId = typeof context.issueId === "string" ? context.issueId : null;
   if (!issueId) return { context, reset: false, conversation: false };
   let publication: ActivityPublication | null = null;
-  const result = await db.transaction(async (tx) => {
+  const result = await fencedTransaction(db, { companyId: run.companyId, agentId: run.agentId }, async (tx) => {
     const [issue] = await tx
       .select()
       .from(issues)

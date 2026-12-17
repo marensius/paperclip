@@ -95,15 +95,6 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
   const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
-  const changedExecution = updated.adapterType !== existing.adapterType
-    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent", "model"].some(
-      (key) => priorAdapterConfig[key] !== afterConfig[key],
-    ));
-  if (changedExecution) {
-    await txDb.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)));
-    await txDb.update(agentRuntimeState).set({ adapterType: updated.adapterType, sessionId: null, stateJson: {}, updatedAt: new Date() })
-      .where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)));
-  }
 
   if (Object.prototype.hasOwnProperty.call(normalizedPatch, "adapterConfig")) {
     await agentCredentialService(txDb).enforceClaudeOAuthBindingClaim(txDb, {
@@ -147,4 +138,42 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
       });
     }
   }
+}
+
+
+export function agentConfigurationChangesExecution(
+  existing: { adapterType: string; adapterConfig: unknown },
+  updated: { adapterType: string; adapterConfig: unknown },
+): boolean {
+  const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
+  const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
+  return updated.adapterType !== existing.adapterType
+    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent", "model"].some(
+      (key) => priorAdapterConfig[key] !== afterConfig[key],
+    ));
+}
+
+/**
+ * S5: execution-configuration changes clear agent session/runtime state inside
+ * the caller's fenced configuration transaction (no second commit).
+ */
+export async function clearAgentExecutionStateForConfiguration(
+  tx: Db,
+  existing: { id: string; companyId: string; adapterType: string; adapterConfig: unknown },
+  updated: { id: string; companyId: string; adapterType: string; adapterConfig: unknown },
+): Promise<void> {
+  if (!agentConfigurationChangesExecution(existing, updated)) return;
+  await tx.delete(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, existing.companyId),
+    eq(agentTaskSessions.agentId, existing.id),
+  ));
+  await tx.update(agentRuntimeState).set({
+    adapterType: updated.adapterType,
+    sessionId: null,
+    stateJson: {},
+    updatedAt: new Date(),
+  }).where(and(
+    eq(agentRuntimeState.companyId, existing.companyId),
+    eq(agentRuntimeState.agentId, existing.id),
+  ));
 }

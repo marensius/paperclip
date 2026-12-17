@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, resolveDatabaseClientIdentity, type Db } from "@paperclipai/db";
 import { and, eq, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 
@@ -40,10 +40,11 @@ export function registerCommittedChatResponseAuthority(
   db: Db,
   authority: CommittedChatResponseAuthority,
 ): () => void {
-  committedChatResponseAuthorities.set(db, authority);
+  const key = resolveDatabaseClientIdentity(db);
+  committedChatResponseAuthorities.set(key, authority);
   return () => {
-    if (committedChatResponseAuthorities.get(db) === authority) {
-      committedChatResponseAuthorities.delete(db);
+    if (committedChatResponseAuthorities.get(key) === authority) {
+      committedChatResponseAuthorities.delete(key);
     }
   };
 }
@@ -53,7 +54,7 @@ export async function authorizeCommittedChatResponse(
   tx: Db,
   input: CommittedChatResponseAuthorizationInput,
 ): Promise<void> {
-  const authority = committedChatResponseAuthorities.get(db);
+  const authority = committedChatResponseAuthorities.get(resolveDatabaseClientIdentity(db));
   if (!authority) throw new CommittedChatResponseAuthorizationError();
   await authority(tx, input);
 }
@@ -99,10 +100,11 @@ export function registerFailedChatRunRetryAuthority(
   db: Db,
   authority: FailedChatRunRetryAuthority,
 ): () => void {
-  failedChatRunRetryAuthorities.set(db, authority);
+  const key = resolveDatabaseClientIdentity(db);
+  failedChatRunRetryAuthorities.set(key, authority);
   return () => {
-    if (failedChatRunRetryAuthorities.get(db) === authority) {
-      failedChatRunRetryAuthorities.delete(db);
+    if (failedChatRunRetryAuthorities.get(key) === authority) {
+      failedChatRunRetryAuthorities.delete(key);
     }
   };
 }
@@ -128,7 +130,7 @@ export async function authorizeFailedChatRunRetryWake(
     }
     return false;
   }
-  const authority = failedChatRunRetryAuthorities.get(db);
+  const authority = failedChatRunRetryAuthorities.get(resolveDatabaseClientIdentity(db));
   const selector = input.contextSnapshot.chatFailedRunRetry;
   if (
     !authority ||
