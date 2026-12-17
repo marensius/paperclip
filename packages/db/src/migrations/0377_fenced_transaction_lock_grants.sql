@@ -4,7 +4,20 @@
 -- 0375 remains the applied schema/trigger migration and 0376 remains the
 -- reviewed base fence-ACL migration; neither is modified or replayed here.
 -- This migration only adds the minimal missing lock/DML privileges discovered
--- by inventorying every fenced transaction path after the C0 rollback.
+-- by inventorying the supported fenced transaction paths after the C0
+-- rollback.
+--
+-- Explicit unsupported exclusion: Speko voice question-response authorization
+-- is NOT granted to paperclip_fenced. That path needs credential fingerprint
+-- reads from company_secrets plus session credential/token columns on
+-- chat_voice_sessions, chat_voice_tool_calls and chat_voice_replies, which
+-- 0376 keeps outside the fenced role boundary. Under paperclip_fenced the
+-- application now fails closed deterministically with
+-- `paperclip_fenced_speko_response_unsupported` before touching those tables
+-- (see external-chat-question-response.ts and chat-attachment-reuse.ts), so
+-- it never surfaces a mid-transaction 42501 missing_privilege. Supporting
+-- Speko under the fence requires a capability-validated SECURITY DEFINER
+-- authorization helper and its own security review.
 --
 -- No TRUNCATE, DDL, ownership, or role-membership change is granted, and all
 -- 0375 protected-table guards and paperclip_fence schema ACLs are preserved.

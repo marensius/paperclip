@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import {
+  agentWakeupRequests,
   agents,
   approvals,
   budgetIncidents,
@@ -15,13 +16,20 @@ import {
   createDb,
   heartbeatRuns,
   inspectMigrations,
+  issueQuestionResponseDeliveries,
   issueThreadInteractions,
   issues,
   runIdentityContexts,
   statusCardUpdates,
   statusCards,
   summarySlots,
+  toolActionRequests,
+  toolApplications,
+  toolConnections,
+  toolInvocations,
+  toolOauthStates,
 } from "@paperclipai/db";
+import type { AskUserQuestionsInteraction } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -38,6 +46,9 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { acceptSteeredIdentity } from "../services/run-identity.js";
 import { budgetService } from "../services/budgets.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";
+import { questionResponseDeliveryValues } from "../services/question-response-delivery.js";
+import { resolveExternalChatResponseWaitAuthorizationInTransaction } from "../services/native-runtime/chat-attachment-reuse.js";
+import { FencedSpekoResponseUnsupportedError } from "../services/native-runtime/external-chat-question-response.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 
 const postgresSupport = await getEmbeddedPostgresTestSupport();
@@ -160,7 +171,10 @@ describePostgres("MAR-1713 migration 0377 fenced transaction privilege fix", () 
         has_column_privilege('paperclip_fenced', 'public.muse_agent_bindings', 'ticket_hash', 'SELECT') as muse_ticket_read,
         has_column_privilege('paperclip_fenced', 'public.dot_agent_bindings', 'pairing_code_hash', 'SELECT') as dot_pairing_read,
         has_table_privilege('paperclip_fenced', 'public.agent_api_keys', 'SELECT') as fenced_api_keys_read,
-        has_table_privilege('paperclip_fenced', 'public.company_secrets', 'SELECT') as fenced_company_secrets_read
+        has_table_privilege('paperclip_fenced', 'public.company_secrets', 'SELECT') as fenced_company_secrets_read,
+        has_table_privilege('paperclip_fenced', 'public.chat_voice_tool_calls', 'SELECT') as fenced_voice_tool_calls_read,
+        has_table_privilege('paperclip_fenced', 'public.chat_voice_replies', 'SELECT') as fenced_voice_replies_read,
+        has_table_privilege('paperclip_fenced', 'public.connection_grants', 'SELECT') as fenced_connection_grants_read
     `);
     expect(privileges[0]).toMatchObject({
       budget_id_lock: true,
@@ -189,6 +203,9 @@ describePostgres("MAR-1713 migration 0377 fenced transaction privilege fix", () 
       dot_pairing_read: false,
       fenced_api_keys_read: false,
       fenced_company_secrets_read: false,
+      fenced_voice_tool_calls_read: false,
+      fenced_voice_replies_read: false,
+      fenced_connection_grants_read: false,
     });
 
     await expect(
@@ -420,10 +437,91 @@ describePostgres("MAR-1713 migration 0377 fenced transaction privilege fix", () 
       sessionGeneration: 1,
     });
 
+    const pendingConfirmationId = randomUUID();
+    await adminDb.insert(issueThreadInteractions).values({
+      id: pendingConfirmationId,
+      companyId,
+      issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: "none",
+      idempotencyKey: `fenced-tool-action-${pendingConfirmationId}`,
+      payload: { version: 1, prompt: "Approve the fenced tool action?" },
+    });
+    const invocationId = randomUUID();
+    await adminDb.insert(toolInvocations).values({
+      id: invocationId,
+      companyId,
+      toolName: "fenced-test-tool",
+      actorType: "system",
+    });
+    const actionRequestId = randomUUID();
+    await adminDb.insert(toolActionRequests).values({
+      id: actionRequestId,
+      companyId,
+      invocationId,
+      issueId,
+      interactionId: pendingConfirmationId,
+      status: "pending",
+      canonicalArgumentsHash: `fenced-args-${actionRequestId}`,
+      canonicalArgumentsSummary: {},
+    });
+
+    const connectionIntentId = randomUUID();
+    await adminDb.insert(issueThreadInteractions).values({
+      id: connectionIntentId,
+      companyId,
+      issueId,
+      kind: "connection_intent",
+      status: "pending",
+      continuationPolicy: "none",
+      idempotencyKey: `fenced-connection-intent-${connectionIntentId}`,
+      payload: {
+        version: 1,
+        serviceSlug: "fenced-service",
+        serviceName: "Fenced service",
+        requestingAgentId: agentId,
+        requestingAgentName: "Hermione Fixture",
+        phase: "requested",
+      },
+    });
+    const applicationId = randomUUID();
+    await adminDb.insert(toolApplications).values({
+      id: applicationId,
+      companyId,
+      applicationKey: `fenced-app-${applicationId}`,
+      name: `Fenced app ${applicationId}`,
+      type: "tool",
+    });
+    const connectionId = randomUUID();
+    await adminDb.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId,
+      name: "Fenced connection",
+      uid: `fenced-connection-${connectionId}`,
+      transport: "mcp_remote",
+    });
+    const oauthState = `fenced-oauth-${randomUUID()}`;
+    await adminDb.insert(toolOauthStates).values({
+      state: oauthState,
+      companyId,
+      connectionId,
+      codeVerifier: "fenced-code-verifier",
+      interactionId: connectionIntentId,
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+
     const updated = await fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) =>
       issueService(runtimeDb).update(issueId, { status: "done" }, tx),
     );
     expect(updated?.status).toBe("done");
+
+    const [settledAction] = await adminDb.select().from(toolActionRequests).where(eq(toolActionRequests.id, actionRequestId));
+    expect(settledAction).toMatchObject({ status: "expired" });
+    expect(await adminDb.select().from(toolOauthStates).where(eq(toolOauthStates.interactionId, connectionIntentId))).toHaveLength(0);
+    const [expiredConnectionIntent] = await adminDb.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, connectionIntentId));
+    expect(expiredConnectionIntent?.status).toBe("expired");
 
     const [interaction] = await adminDb.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
     expect(interaction?.status).toBe("expired");
@@ -527,5 +625,142 @@ describePostgres("MAR-1713 migration 0377 fenced transaction privilege fix", () 
     expect(run?.activeIdentityContextId).toBe(contextId);
     const [steeredIssue] = await adminDb.select().from(issues).where(eq(issues.id, issueId));
     expect(steeredIssue?.continuationIdentityContextId).toBe(contextId);
+  }, 30_000);
+
+  it("fails closed deterministically for Speko voice response authorization under paperclip_fenced", async () => {
+    const { companyId, agentId, issueId, runId } = await seedRunFixture();
+    const sourceRunId = randomUUID();
+    const interactionId = randomUUID();
+    const wakeId = randomUUID();
+    const commentId = randomUUID();
+    const userId = `speko-user-${randomUUID()}`;
+    const sourceContext = {
+      source: "chat:speko",
+      paperclipHarnessCheckedOut: true,
+      issueId,
+      wakeCommentId: commentId,
+      wakeCommentIds: [commentId],
+      paperclipWake: {
+        reason: "External chat message received",
+        externalChatProvider: "speko",
+        checkedOutByHarness: true,
+        issue: { id: issueId, workMode: "standard" },
+        commentIds: [commentId],
+      },
+    };
+    await adminDb.insert(heartbeatRuns).values({
+      id: sourceRunId,
+      companyId,
+      agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      nativeIssueId: issueId,
+      contextSnapshot: sourceContext,
+    });
+    const [interaction] = await adminDb
+      .insert(issueThreadInteractions)
+      .values({
+        id: interactionId,
+        companyId,
+        issueId,
+        kind: "ask_user_questions",
+        status: "answered",
+        sourceRunId,
+        createdByAgentId: agentId,
+        resolvedByUserId: userId,
+        resolvedAt: new Date(),
+        idempotencyKey: `speko-fenced-${interactionId}`,
+        payload: {
+          version: 1,
+          questions: [
+            {
+              id: "color",
+              prompt: "Choose a color",
+              selectionMode: "single",
+              required: true,
+              allowOther: false,
+              options: [
+                { id: "cobalt", label: "Cobalt" },
+                { id: "amber", label: "Amber" },
+              ],
+            },
+          ],
+        },
+        result: { version: 1, answers: [{ questionId: "color", optionIds: ["cobalt"] }] },
+      })
+      .returning();
+    await adminDb.insert(issueQuestionResponseDeliveries).values({
+      ...questionResponseDeliveryValues(interaction! as unknown as AskUserQuestionsInteraction),
+      status: "fallback_queued",
+      deliveryMode: "wake_fallback",
+      targetRunId: runId,
+      attemptCount: 1,
+      acknowledgedAt: new Date(),
+    });
+    await adminDb.insert(agentWakeupRequests).values({
+      id: wakeId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_commented",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      idempotencyKey: `question-response:${interactionId}`,
+      status: "claimed",
+      runId,
+      payload: {
+        issueId,
+        interactionId,
+        sourceRunId,
+        sourceCommentId: commentId,
+        externalChatContinuation: true,
+      },
+    });
+    const context = {
+      issueId,
+      taskId: issueId,
+      source: "issue.interaction.respond",
+      wakeReason: "issue_commented",
+      interactionId,
+      interactionKind: "ask_user_questions",
+      interactionStatus: "answered",
+      sourceRunId,
+      sourceCommentId: commentId,
+      wakeCommentId: commentId,
+      wakeCommentIds: [commentId],
+      externalChatContinuation: true,
+    };
+    await adminDb
+      .update(heartbeatRuns)
+      .set({
+        wakeupRequestId: wakeId,
+        contextSnapshot: context,
+        status: "running",
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+      })
+      .where(eq(heartbeatRuns.id, runId));
+    const binding = { companyId, issueId, runId, agentId };
+
+    const failure = await fencedTransaction(runtimeDb, { companyId, agentId }, async (tx) =>
+      resolveExternalChatResponseWaitAuthorizationInTransaction(
+        tx as unknown as Parameters<typeof resolveExternalChatResponseWaitAuthorizationInTransaction>[0],
+        binding,
+        "nonblocking",
+      ),
+    ).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(FencedSpekoResponseUnsupportedError);
+    expect((failure as FencedSpekoResponseUnsupportedError).code).toBe(
+      "paperclip_fenced_speko_response_unsupported",
+    );
+    expect(sqlErrorCode(failure)).not.toBe("42501");
+
+    await expect(
+      resolveExternalChatResponseWaitAuthorizationInTransaction(adminDb, binding, "read"),
+    ).resolves.toBe("not_applicable");
   }, 30_000);
 });
