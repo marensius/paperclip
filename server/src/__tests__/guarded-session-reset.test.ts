@@ -223,11 +223,11 @@ describePostgres("guarded S1 batch session reset", () => {
     await adminDb.delete(agentSessionResetRequests);
     await adminDb.delete(agentSessionFenceCutovers);
     await adminDb.delete(applicationInstances);
+    await adminDb.execute(sql`update heartbeat_runs set retry_of_run_id = null`);
+    await adminDb.delete(heartbeatRuns);
     await adminDb.delete(agentWakeupRequests);
     await adminDb.delete(agentTaskSessions);
     await adminDb.delete(agentRuntimeState);
-    await adminDb.execute(sql`update heartbeat_runs set retry_of_run_id = null`);
-    await adminDb.delete(heartbeatRuns);
     await adminDb.delete(issues);
     await adminDb.delete(agents);
     await adminDb.delete(companies);
@@ -487,7 +487,7 @@ describePostgres("guarded S1 batch session reset", () => {
     await expect(appDb.execute(sql`delete from agent_task_sessions where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
       .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.execute(sql`update heartbeat_runs set status = 'running' where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
-      .rejects.toMatchObject({ cause: { code: "PC001" } });
+      .rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(appDb.execute(sql`truncate table agent_task_sessions`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(fencedDb.execute(sql`truncate table agent_task_sessions`))
@@ -555,6 +555,229 @@ describePostgres("guarded S1 batch session reset", () => {
         'queued'
       )
     `)).rejects.toMatchObject({ cause: { code: "PC001" } });
+  });
+
+  it("enforces the plan §4.9.2a queue ACL split as non-superuser paperclip_app under an enforced fence", async () => {
+    const runId = randomUUID();
+    const wakeId = randomUUID();
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        insert into agent_wakeup_requests (id, company_id, agent_id, source, status)
+        values (${wakeId}::uuid, ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          'acl-split-test', 'queued')
+      `);
+      await tx.execute(sql`
+        insert into heartbeat_runs (id, company_id, agent_id, status, wakeup_request_id)
+        values (${runId}::uuid, ${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid,
+          'queued', ${wakeId}::uuid)
+      `);
+    });
+
+    const tablePrivileges = await adminDb.execute<{
+      table_name: string;
+      can_select: boolean;
+      can_insert: boolean;
+      can_update: boolean;
+      can_delete: boolean;
+      can_truncate: boolean;
+    }>(sql`
+      select t.table_name,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'SELECT') as can_select,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'INSERT') as can_insert,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'UPDATE') as can_update,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'DELETE') as can_delete,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'TRUNCATE') as can_truncate
+      from (values ('heartbeat_runs'), ('agent_wakeup_requests')) as t(table_name)
+      order by t.table_name
+    `);
+    expect(tablePrivileges).toEqual([
+      { table_name: "agent_wakeup_requests", can_select: true, can_insert: false, can_update: false, can_delete: false, can_truncate: false },
+      { table_name: "heartbeat_runs", can_select: true, can_insert: false, can_update: false, can_delete: false, can_truncate: false },
+    ]);
+
+    const columnPrivileges = await adminDb.execute<{
+      table_name: string;
+      column_name: string;
+      is_admission: boolean;
+      can_update: boolean;
+    }>(sql`
+      select p.table_name, c.column_name,
+        (c.column_name = any(p.admission_columns)) as is_admission,
+        has_column_privilege('paperclip_app', format('public.%I', p.table_name), c.column_name, 'UPDATE') as can_update
+      from paperclip_fence.queue_transition_policy p
+      join information_schema.columns c
+        on c.table_schema = 'public' and c.table_name = p.table_name
+      order by p.table_name, c.column_name
+    `);
+    expect(columnPrivileges.length).toBeGreaterThan(0);
+    for (const row of columnPrivileges) {
+      expect(row.can_update, `${row.table_name}.${row.column_name}`).toBe(!row.is_admission);
+    }
+
+    const finalizerPrivileges = await adminDb.execute<{ run_finalizer: boolean; wakeup_finalizer: boolean }>(sql`
+      select
+        has_function_privilege('paperclip_app', 'public.finalize_run_status(uuid,uuid,uuid,text,text)', 'EXECUTE') as run_finalizer,
+        has_function_privilege('paperclip_app', 'public.finalize_wakeup_request(uuid,uuid,uuid,text,text)', 'EXECUTE') as wakeup_finalizer
+    `);
+    expect(finalizerPrivileges[0]).toEqual({ run_finalizer: true, wakeup_finalizer: true });
+
+    await expect(appDb.insert(heartbeatRuns).values({
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      status: "queued",
+    })).rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.insert(agentWakeupRequests).values({
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      source: "acl-split-test",
+      status: "queued",
+    })).rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`delete from heartbeat_runs where id = ${runId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`delete from agent_wakeup_requests where id = ${wakeId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`update heartbeat_runs set status = 'running' where id = ${runId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`update heartbeat_runs set responsible_user_id = 'attacker' where id = ${runId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`update heartbeat_runs set session_reset_epoch = 99 where id = ${runId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`update agent_wakeup_requests set status = 'claimed' where id = ${wakeId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`update agent_wakeup_requests set payload = '{"tampered":true}'::jsonb where id = ${wakeId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+    await expect(appDb.execute(sql`update agent_wakeup_requests set claimed_at = clock_timestamp() where id = ${wakeId}`))
+      .rejects.toMatchObject({ cause: { code: "42501" } });
+
+    const benignRunUpdate = await appDb.execute<{ id: string; error: string | null }>(sql`
+      update heartbeat_runs set error = 'benign-bookkeeping', updated_at = clock_timestamp()
+      where id = ${runId} returning id, error
+    `);
+    expect(benignRunUpdate[0]).toMatchObject({ id: runId, error: "benign-bookkeeping" });
+    const benignWakeUpdate = await appDb.execute<{ id: string; error: string | null }>(sql`
+      update agent_wakeup_requests set error = 'benign-wake-bookkeeping', updated_at = clock_timestamp()
+      where id = ${wakeId} returning id, error
+    `);
+    expect(benignWakeUpdate[0]).toMatchObject({ id: wakeId, error: "benign-wake-bookkeeping" });
+
+    const selectedRuns = await appDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const selectedWakes = await appDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(selectedRuns).toHaveLength(1);
+    expect(selectedWakes).toHaveLength(1);
+    expect(selectedRuns[0]).toMatchObject({ status: "queued", error: "benign-bookkeeping" });
+    expect(selectedWakes[0]).toMatchObject({ status: "queued", error: "benign-wake-bookkeeping" });
+
+    const finalizedRun = await appDb.execute<{ finalized: boolean }>(sql`
+      select public.finalize_run_status(${runId}::uuid, ${fixture.companyId}::uuid,
+        ${GUARDED_SESSION_RESET_AGENT_ID}::uuid, 'queued', 'succeeded') as finalized
+    `);
+    const finalizedWake = await appDb.execute<{ finalized: boolean }>(sql`
+      select public.finalize_wakeup_request(${wakeId}::uuid, ${fixture.companyId}::uuid,
+        ${GUARDED_SESSION_RESET_AGENT_ID}::uuid, 'queued', 'completed') as finalized
+    `);
+    expect(finalizedRun[0]?.finalized).toBe(true);
+    expect(finalizedWake[0]?.finalized).toBe(true);
+    const [runAfter] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [wakeAfter] = await adminDb.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(runAfter).toMatchObject({ status: "succeeded", error: "benign-bookkeeping" });
+    expect(wakeAfter).toMatchObject({ status: "completed", error: "benign-wake-bookkeeping" });
+
+    await expect(appDb.execute(sql`
+      select public.finalize_run_status(${runId}::uuid, ${fixture.companyId}::uuid,
+        ${GUARDED_SESSION_RESET_AGENT_ID}::uuid, 'succeeded', 'queued')
+    `)).rejects.toMatchObject({ cause: { code: "PC001" } });
+
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.assert_fence_integrity(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid)
+      `);
+    });
+  });
+
+  it("applies 0378 on an already-enforced state without un-enforcing and restores the ACL split", async () => {
+    const [cutoverBefore] = await adminDb.select().from(agentSessionFenceCutovers)
+      .where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    const [agentBefore] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(cutoverBefore.state).toBe("enforced");
+    expect(cutoverBefore.enforcedAt).not.toBeNull();
+    expect(agentBefore.sessionWriteGuard).toBe("enforced");
+
+    // Simulate the pre-0378 0376 ACL state: table-level queue DML for paperclip_app.
+    await adminDb.execute(sql`revoke all on public.heartbeat_runs, public.agent_wakeup_requests from paperclip_app`);
+    await adminDb.execute(sql`grant select, insert, update, delete on public.heartbeat_runs to paperclip_app`);
+    await adminDb.execute(sql`grant select, insert, update, delete on public.agent_wakeup_requests to paperclip_app`);
+    await expect(withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.assert_fence_integrity(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid)
+      `);
+    })).rejects.toMatchObject({ cause: { code: "PC002" } });
+
+    const migrationSql = readFileSync(
+      new URL("../../../packages/db/src/migrations/0378_queue_acl_split.sql", import.meta.url),
+      "utf8",
+    );
+    const statements = migrationSql
+      .split(/-->\s*statement-breakpoint/)
+      .map((statement) => statement.trim())
+      .filter((statement) => statement.replace(/--.*$/gm, "").trim().length > 0);
+    for (const statement of statements) {
+      await adminDb.execute(sql.raw(statement));
+    }
+
+    const [cutoverAfter] = await adminDb.select().from(agentSessionFenceCutovers)
+      .where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
+    const [agentAfter] = await adminDb.select().from(agents).where(eq(agents.id, GUARDED_SESSION_RESET_AGENT_ID));
+    expect(cutoverAfter).toMatchObject({
+      state: "enforced",
+      enforcedAt: cutoverBefore.enforcedAt,
+      policyVersion: cutoverBefore.policyVersion,
+      writerInventoryDigest: cutoverBefore.writerInventoryDigest,
+      queuePolicyDigest: cutoverBefore.queuePolicyDigest,
+    });
+    expect(agentAfter).toMatchObject({
+      sessionWriteGuard: "enforced",
+      sessionResetEpoch: agentBefore.sessionResetEpoch,
+    });
+
+    await withFence(fixture.companyId, async (tx) => {
+      await tx.execute(sql`
+        select paperclip_fence.assert_fence_integrity(${fixture.companyId}::uuid, ${GUARDED_SESSION_RESET_AGENT_ID}::uuid)
+      `);
+    });
+    await recordNegativeCheck(fixture.companyId);
+    const probeRows = await adminDb.execute<{ passed: boolean; probe_key: string }>(sql`
+      select probe_key, passed from paperclip_fence.cutover_probe_results
+      where company_id = ${fixture.companyId}::uuid
+        and agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}::uuid
+      order by probe_key
+    `);
+    expect(probeRows).toHaveLength(11);
+    expect(probeRows.filter((row) => !row.passed)).toEqual([]);
+
+    const privileges = await adminDb.execute<{
+      table_name: string;
+      can_select: boolean;
+      can_insert: boolean;
+      can_update: boolean;
+      can_delete: boolean;
+    }>(sql`
+      select t.table_name,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'SELECT') as can_select,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'INSERT') as can_insert,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'UPDATE') as can_update,
+        has_table_privilege('paperclip_app', format('public.%I', t.table_name), 'DELETE') as can_delete
+      from (values ('heartbeat_runs'), ('agent_wakeup_requests')) as t(table_name)
+      order by t.table_name
+    `);
+    expect(privileges).toEqual([
+      { table_name: "agent_wakeup_requests", can_select: true, can_insert: false, can_update: false, can_delete: false },
+      { table_name: "heartbeat_runs", can_select: true, can_insert: false, can_update: false, can_delete: false },
+    ]);
+    await expect(appDb.insert(heartbeatRuns).values({
+      companyId: fixture.companyId,
+      agentId: GUARDED_SESSION_RESET_AGENT_ID,
+      status: "queued",
+    })).rejects.toMatchObject({ cause: { code: "42501" } });
   });
 
   it("classifies every queue column and status exactly once", async () => {
@@ -630,7 +853,7 @@ describePostgres("guarded S1 batch session reset", () => {
     await adminDb.update(agentSessionFenceCutovers).set({ enforcedAt: new Date() }).where(eq(agentSessionFenceCutovers.agentId, GUARDED_SESSION_RESET_AGENT_ID));
 
     await expect(appDb.execute(sql`delete from heartbeat_runs where id = ${parentId}`))
-      .rejects.toMatchObject({ cause: { code: "PC001" } });
+      .rejects.toMatchObject({ cause: { code: "42501" } });
     const [child] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, childId));
     expect(child.retryOfRunId).toBe(parentId);
   });
@@ -1089,7 +1312,7 @@ describePostgres("guarded S1 batch session reset", () => {
     `);
   });
 
-  it("denies old writers for the enforced agent while non-target writers keep working", async () => {
+  it("denies old writers for the enforced agent while benign queue updates and non-target session writes keep working", async () => {
     const otherAgentId = randomUUID();
     const otherRuntimeSession = `other-${randomUUID()}`;
     await adminDb.insert(agents).values({
@@ -1101,14 +1324,15 @@ describePostgres("guarded S1 batch session reset", () => {
       lifecycleState: "ready",
       lifecycleVersion: 1,
     });
-    await appDb.insert(heartbeatRuns).values({
+    await adminDb.insert(heartbeatRuns).values({
       id: randomUUID(),
       companyId: fixture.companyId,
       agentId: otherAgentId,
       status: "queued",
     });
     const [otherRun] = await adminDb.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, otherAgentId));
-    await appDb.execute(sql`update heartbeat_runs set updated_at = now() where id = ${otherRun.id}`);
+    await expect(appDb.execute(sql`update heartbeat_runs set updated_at = now() where id = ${otherRun.id}`))
+      .resolves.toBeDefined();
     await appDb.insert(agentTaskSessions).values({
       id: randomUUID(),
       companyId: fixture.companyId,
@@ -1129,14 +1353,14 @@ describePostgres("guarded S1 batch session reset", () => {
       companyId: fixture.companyId,
       agentId: GUARDED_SESSION_RESET_AGENT_ID,
       status: "queued",
-    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+    })).rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(appDb.insert(agentWakeupRequests).values({
       id: randomUUID(),
       companyId: fixture.companyId,
       agentId: GUARDED_SESSION_RESET_AGENT_ID,
       source: "test",
       status: "queued",
-    })).rejects.toMatchObject({ cause: { code: "PC001" } });
+    })).rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(appDb.insert(agentTaskSessions).values({
       id: randomUUID(),
       companyId: fixture.companyId,
@@ -1152,7 +1376,7 @@ describePostgres("guarded S1 batch session reset", () => {
     await expect(appDb.execute(sql`delete from agent_task_sessions where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
       .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.execute(sql`update heartbeat_runs set status = 'running' where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
-      .rejects.toMatchObject({ cause: { code: "PC001" } });
+      .rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(fencedDb.execute(sql`delete from agent_task_sessions where agent_id = ${GUARDED_SESSION_RESET_AGENT_ID}`))
       .rejects.toMatchObject({ cause: { code: "PC001" } });
 
@@ -1211,7 +1435,7 @@ describePostgres("guarded S1 batch session reset", () => {
     expect(oldWriteSettled).toBe(false);
     proceed();
     await enforceTx;
-    await expect(oldWrite).rejects.toMatchObject({ cause: { code: "PC001" } });
+    await expect(oldWrite).rejects.toMatchObject({ cause: { code: "42501" } });
     const runs = await adminDb.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.agentId, GUARDED_SESSION_RESET_AGENT_ID),
       eq(heartbeatRuns.status, "queued"),
