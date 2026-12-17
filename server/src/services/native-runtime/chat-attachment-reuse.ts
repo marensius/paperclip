@@ -32,8 +32,12 @@ import { loadConfig } from "../../config.js";
 import { HttpError } from "../../errors.js";
 import { voiceSessionStore, type VoiceTransaction } from "../voice/voice-session-store.js";
 import { issueService } from "../issues.js";
+import { isFencedParticipantSession } from "../fenced-participant-pool.js";
 import { boundExternalChatProvider } from "./external-chat-provider.js";
-import { resolveExternalChatQuestionResponse } from "./external-chat-question-response.js";
+import {
+  FencedSpekoResponseUnsupportedError,
+  resolveExternalChatQuestionResponse,
+} from "./external-chat-question-response.js";
 
 export const LIST_CHAT_ATTACHMENTS_TOOL_NAME = "list_chat_attachments";
 export const REUSE_CHAT_ATTACHMENT_TOOL_NAME = "reuse_chat_attachment";
@@ -363,6 +367,9 @@ async function principalAuthorized(
       : principalQuery.for("update").limit(1));
   if (!principal) return false;
   if (endpoint.provider === "speko") {
+    if (await isFencedParticipantSession(tx)) {
+      throw new FencedSpekoResponseUnsupportedError();
+    }
     try {
       await voiceSessionStore(tx, { allowLocalBoard: loadConfig().deploymentMode === "local_trusted", nonblockingAuthority: lockMode === "nonblocking" })
         .authorizePrincipal(tx as unknown as VoiceTransaction, endpoint.companyId, endpoint.id, principal.externalId);

@@ -115,6 +115,17 @@ export async function verifyFencedParticipantPoolReady(pool: FencedParticipantPo
 }
 
 /**
+ * True only inside a transaction whose session role is the least-privilege
+ * fenced participant login. Capability-sensitive paths use this to fail closed
+ * deterministically instead of surfacing a PostgreSQL privilege error (42501).
+ */
+export async function isFencedParticipantSession(tx: Db): Promise<boolean> {
+  if (typeof (tx as { execute?: unknown }).execute !== "function") return false;
+  const rows = await tx.execute<{ session_user: string }>(sql`select session_user::text as session_user`);
+  return rows[0]?.session_user === "paperclip_fenced";
+}
+
+/**
  * Only a pool whose runtime role authenticated as paperclip_fenced is exposed
  * to runtime consumers. A configured-but-unverified pool is disabled until
  * verification succeeds, so fence_support, wrappers, heartbeats, and writers

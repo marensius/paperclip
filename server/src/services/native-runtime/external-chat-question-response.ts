@@ -27,10 +27,26 @@ import {
 } from "../chat-question-forms.js";
 import { questionResponseDeliveryValues } from "../question-response-delivery.js";
 import { voiceSessionStore, type VoiceTransaction, currentVoiceCredentialFingerprint } from "../voice/voice-session-store.js";
+import { isFencedParticipantSession } from "../fenced-participant-pool.js";
 import { nativeSha256 } from "./canonical.js";
 
 export const EXTERNAL_CHAT_QUESTION_RESPONSE_KEY =
   "paperclipExternalChatQuestionResponse";
+
+/**
+ * Speko voice answer authorization needs credential-secret and session-token
+ * columns that the paperclip_fenced role is intentionally denied (0376).
+ * Fenced transactions fail closed with this explicit error instead of a 42501
+ * missing_privilege at an arbitrary query.
+ */
+export class FencedSpekoResponseUnsupportedError extends Error {
+  readonly code = "paperclip_fenced_speko_response_unsupported";
+
+  constructor() {
+    super("Speko voice response authorization is unavailable under the paperclip_fenced role");
+    this.name = "FencedSpekoResponseUnsupportedError";
+  }
+}
 type Binding = {
   companyId: string;
   issueId: string;
@@ -425,6 +441,9 @@ async function resolveQuestionResponseChain(
     return null;
 
   if (provider === "speko") {
+    if (await isFencedParticipantSession(tx)) {
+      throw new FencedSpekoResponseUnsupportedError();
+    }
     // A model-selected interaction ID is insufficient. Require the exact
     // canonical answer, a presented publication, and the durable signed-tool
     // receipt committed atomically with that answer. No synthetic identity link.
@@ -548,7 +567,9 @@ async function resolveQuestionResponseChain(
       comment: issueComments,
       conversation: chatConversations,
       endpoint: chatEndpoints,
-      identity: chatIdentityLinks,
+      identityId: chatIdentityLinks.id,
+      identityStatus: chatIdentityLinks.status,
+      identityPaperclipUserId: chatIdentityLinks.paperclipUserId,
     })
     .from(chatActions)
     .innerJoin(
@@ -633,7 +654,9 @@ async function resolveQuestionResponseChain(
       comment: issueComments,
       conversation: chatConversations,
       endpoint: chatEndpoints,
-      identity: chatIdentityLinks,
+      identityId: chatIdentityLinks.id,
+      identityStatus: chatIdentityLinks.status,
+      identityPaperclipUserId: chatIdentityLinks.paperclipUserId,
     })
     .from(chatPublications)
     .innerJoin(
@@ -755,7 +778,9 @@ async function resolveQuestionResponseChain(
     comment,
     conversation,
     endpoint,
-    identity,
+    identityId,
+    identityStatus,
+    identityPaperclipUserId,
   } = actions[0]!;
   if (action) {
     if (chain.actionIds.has(action.id)) return null;
@@ -839,8 +864,8 @@ async function resolveQuestionResponseChain(
     !publication.providerMessageId ||
     publication.issueId !== binding.issueId ||
     record(publication.payload).interactionId !== interaction.id ||
-    identity.status !== "linked" ||
-    identity.paperclipUserId !== interaction.resolvedByUserId
+    identityStatus !== "linked" ||
+    identityPaperclipUserId !== interaction.resolvedByUserId
   )
     return null;
   const marker: Marker = {
@@ -910,7 +935,7 @@ async function resolveQuestionResponseChain(
         generation: conversation.sessionGeneration,
       },
       endpointId: endpoint.id,
-      identityId: identity.id,
+      identityId,
     }),
   };
   if (

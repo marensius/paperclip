@@ -1178,7 +1178,12 @@ async function resolveLinkedSecretProposal(
         eq(companySecretProposals.status, "pending"),
       ),
     )
-    .returning();
+    .returning({
+      id: companySecretProposals.id,
+      proposedByAgentId: companySecretProposals.proposedByAgentId,
+      originRunId: companySecretProposals.originRunId,
+      originIssueId: companySecretProposals.originIssueId,
+    });
   if (!proposal) throw conflict("Linked secret proposal is no longer pending");
   const actorType = outcome.actor.userId
     ? ("user" as const)

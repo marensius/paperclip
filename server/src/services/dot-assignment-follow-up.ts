@@ -13,7 +13,7 @@ export async function publishActiveDotComment(db: Db, input: {
 }): Promise<false | { assignmentId: string; consumed: boolean }> {
   // Mailbox writers and cursor readers share the binding lock. An event is a
   // reference to task input; it never grants tools or steers the provider.
-  const [binding] = await db.select().from(dotAgentBindings).where(and(
+  const [binding] = await db.select({ id: dotAgentBindings.id, companyId: dotAgentBindings.companyId, agentId: dotAgentBindings.agentId, generation: dotAgentBindings.generation, status: dotAgentBindings.status, revokedAt: dotAgentBindings.revokedAt }).from(dotAgentBindings).where(and(
     eq(dotAgentBindings.id, input.bindingId), eq(dotAgentBindings.companyId, input.companyId),
     eq(dotAgentBindings.agentId, input.agentId), eq(dotAgentBindings.status, "ready"),
     isNull(dotAgentBindings.revokedAt))).for("update");
@@ -71,7 +71,7 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
       sql`${agentWakeupRequests.payload}->>'dotAssignmentFollowUp' = ${source.id}`)).orderBy(agentWakeupRequests.createdAt,agentWakeupRequests.id).for("update");
     await tx.select({id:heartbeatRuns.id}).from(heartbeatRuns).where(eq(heartbeatRuns.id,source.runId)).for("update");
     return withExternalAdmissionGuard(tx,source.companyId,source.agentId,async()=>{
-    const [binding] = await tx.select().from(dotAgentBindings).where(and(
+    const [binding] = await tx.select({ id: dotAgentBindings.id, companyId: dotAgentBindings.companyId, agentId: dotAgentBindings.agentId, generation: dotAgentBindings.generation, status: dotAgentBindings.status, revokedAt: dotAgentBindings.revokedAt }).from(dotAgentBindings).where(and(
       eq(dotAgentBindings.id, source.bindingId), eq(dotAgentBindings.companyId, source.companyId),
       eq(dotAgentBindings.agentId, source.agentId), eq(dotAgentBindings.generation, source.bindingGeneration),
       eq(dotAgentBindings.status, "ready"), isNull(dotAgentBindings.revokedAt))).for("update");
