@@ -2633,6 +2633,13 @@
       "when": 1797400000000,
       "tag": "0377_fenced_transaction_lock_grants",
       "breakpoints": true
+    },
+    {
+      "idx": 378,
+      "version": "7",
+      "when": 1797515000000,
+      "tag": "0378_queue_acl_split",
+      "breakpoints": true
     }
   ]
 }
