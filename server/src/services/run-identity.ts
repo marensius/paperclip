@@ -13,6 +13,7 @@ import { conflict, forbidden } from "../errors.js";
 import { boundRunIssueId } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
+import { fencedTransaction, getSharedFencedParticipantPool } from "./fenced-participant-pool.js";
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
@@ -161,6 +162,28 @@ async function activate(executor: Executor, context: RunIdentityContext) {
       );
 }
 
+async function runIdentityTransaction<T>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId?: string },
+  work: (tx: Db) => Promise<T>,
+): Promise<T> {
+  const agentId = input.agentId ?? (await db
+    .select({ agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.id, input.runId),
+        eq(heartbeatRuns.companyId, input.companyId),
+      ),
+    ))[0]?.agentId;
+  if (!agentId) throw forbidden("Run identity does not belong to this company");
+  const execute = (tx: Db) => work(tx);
+  if (getSharedFencedParticipantPool()) {
+    return fencedTransaction(db, { companyId: input.companyId, agentId }, (tx) => execute(tx));
+  }
+  return db.transaction(async (transaction) => execute(transaction as unknown as Db));
+}
+
 /** Called only for newly dispatched runs. Historical rows are never backfilled. */
 export async function initializeRunIdentity(
   db: Db,
@@ -176,7 +199,7 @@ export async function initializeRunIdentity(
     cause: string;
   },
 ) {
-  return db.transaction(async (tx) => {
+  return runIdentityTransaction(db, { companyId: input.companyId, runId: input.runId }, async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx
       .select()
@@ -339,7 +362,17 @@ export async function reserveSteeredIdentity(
   db: Db,
   input: Parameters<typeof prepareSteeredIdentity>[1],
 ) {
-  return db.transaction(async (tx) => {
+  const [existingRun] = await db
+    .select({ agentId: heartbeatRuns.agentId, activeIdentityContextId: heartbeatRuns.activeIdentityContextId })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.id, input.runId),
+        eq(heartbeatRuns.companyId, input.companyId),
+      ),
+    );
+  if (!existingRun?.activeIdentityContextId) return null;
+  return runIdentityTransaction(db, { companyId: input.companyId, runId: input.runId, agentId: existingRun.agentId }, async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx
       .select()
@@ -432,7 +465,7 @@ export async function captureRunIdentity(
   input: { companyId: string; runId: string; agentId: string },
 ) {
   // Lock acquisition serializes with steering delivery and its durable acknowledgement.
-  return db.transaction(async (tx) => {
+  return runIdentityTransaction(db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId }, async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx
       .select()
@@ -506,7 +539,21 @@ export async function reconcileSteeredIdentity(
   db: Db,
   context: RunIdentityContext,
 ) {
-  await db.transaction(async (tx) => {
+  const [existingRun] = await db
+    .select({ agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.id, context.runId),
+        eq(heartbeatRuns.companyId, context.companyId),
+      ),
+    );
+  if (!existingRun) return;
+  await runIdentityTransaction(db, {
+    companyId: context.companyId,
+    runId: context.runId,
+    agentId: existingRun.agentId,
+  }, async (tx) => {
     await lockIdentityTask(tx, context.companyId, context.runId);
     const [run] = await tx
       .select()

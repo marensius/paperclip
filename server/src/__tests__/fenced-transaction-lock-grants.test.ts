@@ -43,7 +43,7 @@ import {
 } from "../services/fenced-participant-pool.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
-import { acceptSteeredIdentity } from "../services/run-identity.js";
+import { acceptSteeredIdentity, initializeRunIdentity } from "../services/run-identity.js";
 import { budgetService } from "../services/budgets.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";
 import { questionResponseDeliveryValues } from "../services/question-response-delivery.js";
@@ -762,5 +762,28 @@ describePostgres("MAR-1713 migration 0377 fenced transaction privilege fix", () 
     await expect(
       resolveExternalChatResponseWaitAuthorizationInTransaction(adminDb, binding, "read"),
     ).resolves.toBe("not_applicable");
+  }, 30_000);
+
+  it("initializes run identity through the fenced participant when 0378 queue ACLs are active", async () => {
+    const fixture = await seedRunFixture();
+    const identity = await initializeRunIdentity(runtimeDb, {
+      companyId: fixture.companyId,
+      runId: fixture.runId,
+      responsibleUserId: "board-user",
+      issueId: fixture.issueId,
+      cause: "dispatch",
+    });
+    expect(identity.responsibleUserId).toBe("board-user");
+    const [run] = await adminDb
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run?.activeIdentityContextId).toBe(identity.id);
+    expect(run?.responsibleUserId).toBe("board-user");
+    const [issue] = await adminDb
+      .select()
+      .from(issues)
+      .where(eq(issues.id, fixture.issueId));
+    expect(issue?.continuationIdentityContextId).toBe(identity.id);
   }, 30_000);
 });
