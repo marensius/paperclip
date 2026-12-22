@@ -2647,6 +2647,13 @@
       "when": 1797600000000,
       "tag": "0379_fenced_run_identity_insert",
       "breakpoints": true
+    },
+    {
+      "idx": 380,
+      "version": "7",
+      "when": 1797610000000,
+      "tag": "0380_restore_queue_app_privileges",
+      "breakpoints": true
     }
   ]
 }
