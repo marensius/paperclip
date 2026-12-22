@@ -457,9 +457,9 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await adminDb.execute(sql`update agents set session_write_guard = 'enforced' where id = ${agentId}`);
 
     await expect(appDb.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId)))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.delete(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
 
     const finalized = await appDb.execute<{ finalized: boolean }>(sql`
       select public.finalize_run_status(${runId}::uuid, ${companyId}::uuid, ${agentId}::uuid, 'queued', 'succeeded') as finalized
@@ -574,15 +574,15 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
     await expect(appDb.execute(sql`set role paperclip_fenced`))
       .rejects.toMatchObject({ cause: { code: "42501" } });
     await expect(appDb.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId)))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.update(heartbeatRuns).set({ responsibleUserId: "attacker" }).where(eq(heartbeatRuns.id, runId)))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.update(agentWakeupRequests).set({ payload: { tampered: true } }).where(eq(agentWakeupRequests.id, wakeId)))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     await expect(appDb.insert(heartbeatRuns).values({ companyId, agentId, status: "queued" }))
-      .rejects.toMatchObject({ cause: { code: "42501" } });
+      .rejects.toMatchObject({ cause: { code: "PC001" } });
     // Benign bookkeeping UPDATE remains available on paperclip_app.
     const benign = await appDb.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, runId)).returning({ id: heartbeatRuns.id });
     expect(benign).toHaveLength(1);
@@ -747,7 +747,7 @@ describePostgres("MAR-1667 B5/B6 fenced participant pool, heartbeat, and migrati
 
     await expect(runtimeDb.transaction(async (tx) => {
       await tx.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
-    })).rejects.toMatchObject({ cause: { code: "42501" } });
+    })).rejects.toMatchObject({ cause: { code: "PC001" } });
 
     const cancelled = await issueTreeControlService(runtimeDb).cancelUnclaimedWakeupsForTree(companyId, rootIssueId, "tree paused");
     expect(cancelled.map((row) => row.agentId).sort()).toEqual([agentId, secondAgentId].sort());
