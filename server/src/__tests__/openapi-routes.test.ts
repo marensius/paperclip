@@ -474,6 +474,37 @@ describe("openapi routes", () => {
     expect(patch.responses["409"]).toBeDefined();
     expect(patch.description).toContain("send exactly status=todo and expectedStatusVersion");
   });
+  it("documents the agent-only archived inbox read contract", () => {
+    const { spec } = loadSpecRoutes();
+    const operation = spec.paths["/api/agents/me/inbox/archived"].get;
+    expect(operation.security).toEqual([{ AgentBearerAuth: [] }]);
+    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "agent" });
+    expect(operation.responses["200"].headers["Cache-Control"].schema.enum).toEqual([
+      "private, no-store",
+    ]);
+    expect(
+      operation.parameters
+        .filter((parameter: { in: string }) => parameter.in === "query")
+        .map((parameter: { name: string }) => parameter.name)
+        .sort(),
+    ).toEqual(["cursor", "limit", "status", "userId"]);
+    const schema = operation.responses["200"].content["application/json"].schema;
+    expect(schema.required).toEqual(["items", "nextCursor"]);
+    expect(Object.keys(schema.properties.items.items.properties).sort()).toEqual([
+      "archivedAt",
+      "cancelledAt",
+      "completedAt",
+      "id",
+      "identifier",
+      "inboxVisible",
+      "status",
+      "updatedAt",
+    ]);
+    expect(operation.responses["400"]).toBeDefined();
+    expect(operation.responses["401"]).toBeDefined();
+    expect(operation.responses["403"]).toBeDefined();
+  });
+
   it("serves the generated OpenAPI document", async () => {
     const res = await request(createApp()).get("/api/openapi.json");
 

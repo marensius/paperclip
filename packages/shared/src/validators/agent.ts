@@ -244,6 +244,49 @@ export const agentMineInboxQuerySchema = z.object({
 
 export type AgentMineInboxQuery = z.infer<typeof agentMineInboxQuerySchema>;
 
+export const AGENT_INBOX_ARCHIVED_STATUSES = ["done", "cancelled"] as const;
+export type AgentInboxArchivedStatus = (typeof AGENT_INBOX_ARCHIVED_STATUSES)[number];
+
+const agentInboxArchivedStatusListSchema = z
+  .array(z.enum(AGENT_INBOX_ARCHIVED_STATUSES))
+  .min(1)
+  .max(AGENT_INBOX_ARCHIVED_STATUSES.length)
+  .refine((values) => new Set(values).size === values.length, {
+    message: "Duplicate status values are not allowed",
+  });
+
+function normalizeAgentInboxArchivedStatusQuery(value: unknown) {
+  if (value === undefined) return [...AGENT_INBOX_ARCHIVED_STATUSES];
+  const entries = Array.isArray(value) ? value : [value];
+  if (entries.some((entry) => typeof entry !== "string")) return value;
+  return entries.flatMap((entry) =>
+    (entry as string).split(",").map((status) => status.trim()),
+  );
+}
+
+function normalizeAgentInboxArchivedLimitQuery(value: unknown) {
+  if (value === undefined) return 500;
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return value;
+  return Number(trimmed);
+}
+
+export const agentInboxArchivedQuerySchema = z.object({
+  userId: z.string().trim().min(1).optional(),
+  status: z.preprocess(
+    normalizeAgentInboxArchivedStatusQuery,
+    agentInboxArchivedStatusListSchema,
+  ),
+  limit: z.preprocess(
+    normalizeAgentInboxArchivedLimitQuery,
+    z.number().int().min(1).max(1000),
+  ),
+  cursor: z.string().trim().min(1).max(1024).optional(),
+}).strict();
+
+export type AgentInboxArchivedQuery = z.infer<typeof agentInboxArchivedQuerySchema>;
+
 export const wakeAgentSchema = z.object({
   source: z
     .enum(["timer", "assignment", "on_demand", "automation"])

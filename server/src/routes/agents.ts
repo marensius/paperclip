@@ -55,6 +55,7 @@ import { sha256Digest } from "../services/feedback-redaction.js";
 import {
   agentSkillSyncSchema,
   agentMineInboxQuerySchema,
+  agentInboxArchivedQuerySchema,
   ADAPTER_AGNOSTIC_KEYS,
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
   createAgentKeySchema,
@@ -121,6 +122,10 @@ import {
   workspaceOperationService,
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import {
+  listArchivedInboxIssues,
+  resolveInboxArchiveTarget,
+} from "../services/inbox-archive.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -4101,6 +4106,32 @@ export function agentRoutes(
     });
 
     res.json(rows);
+  });
+
+  router.get("/agents/me/inbox/archived", async (req, res) => {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.companyId) {
+      res.status(401).json({ error: "Agent authentication required" });
+      return;
+    }
+
+    const query = agentInboxArchivedQuerySchema.parse(req.query);
+    const companyId = req.actor.companyId;
+    const target = await resolveInboxArchiveTarget(db, req.actor, {
+      companyId,
+      explicitUserId: query.userId,
+      resource: { type: "company", companyId },
+    });
+    const result = await listArchivedInboxIssues(db, {
+      companyId,
+      userId: target.userId,
+      actor: req.actor,
+      statuses: query.status,
+      limit: query.limit,
+      cursor: query.cursor,
+    });
+
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(result);
   });
 
   router.get("/agents/:id/identity", async (req, res) => {

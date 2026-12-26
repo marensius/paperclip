@@ -1304,6 +1304,7 @@ function registerCurrentRoute(input: {
 
 type OpenApiAuthLevel =
   | "public"
+  | "agent"
   | "agent_run"
   | "agent_heartbeat"
   | "runtime_tools"
@@ -1366,6 +1367,10 @@ const PUBLIC_OPERATIONS = new Set([
   "POST /mcp/gateways/{gatewayPublicId}",
   "GET /api/tool-gateway/gateways/{gatewayId}/mcp",
   "POST /api/tool-gateway/gateways/{gatewayId}/mcp",
+]);
+
+const AGENT_ONLY_OPERATIONS = new Set([
+  "GET /api/agents/me/inbox/archived",
 ]);
 
 const BOARD_ONLY_PREFIXES = [
@@ -1777,6 +1782,7 @@ function resolveOperationAuthLevel(
   if (path === "/api/companies/{companyId}/grok-invitations"
       || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/grok-binding(?:\/(?:routine|verify|retry|stop|recover))?$/.test(path)) return "board";
   if (PUBLIC_OPERATIONS.has(key)) return "public";
+  if (AGENT_ONLY_OPERATIONS.has(key)) return "agent";
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "board";
   if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
@@ -1848,10 +1854,10 @@ function applyDocumentFixups(document: any): any {
       const authLevel = resolveOperationAuthLevel(method, path);
       if (authLevel === "public") {
         operation.security = [];
+      } else if (authLevel === "agent" || authLevel === "agent_heartbeat") {
+        operation.security = [securityRequirement(AGENT_BEARER_AUTH_SCHEME)];
       } else if (authLevel === "agent_run") {
         operation.security = [securityRequirement(AGENT_RUN_AUTH_SCHEME)];
-      } else if (authLevel === "agent_heartbeat") {
-        operation.security = [securityRequirement(AGENT_BEARER_AUTH_SCHEME)];
       } else if (authLevel === "runtime_tools") {
         operation.security = RUNTIME_TOOLS_SECURITY;
       } else if (authLevel === "authenticated") {
@@ -1865,6 +1871,8 @@ function applyDocumentFixups(document: any): any {
           ? { actor: "board", instanceAdmin: true }
           : authLevel === "board"
             ? { actor: "board" }
+            : authLevel === "agent"
+              ? { actor: "agent" }
             : authLevel === "agent_run"
               ? { actor: "agent", heartbeatBound: true, taskBound: true }
             : authLevel === "agent_heartbeat"
@@ -3723,6 +3731,48 @@ registry.registerPath({
   tags: ["agents"],
   summary: "Get current agent assigned inbox items",
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+const inboxArchivedItemSchema = z.object({
+  id: z.string().uuid(),
+  identifier: z.string().nullable(),
+  status: z.enum(["done", "cancelled"]),
+  completedAt: z.string().datetime().nullable(),
+  cancelledAt: z.string().datetime().nullable(),
+  updatedAt: z.string().datetime(),
+  archivedAt: z.string().datetime(),
+  inboxVisible: z.boolean(),
+});
+
+const inboxArchivedResponseSchema = z.object({
+  items: z.array(inboxArchivedItemSchema),
+  nextCursor: z.string().nullable(),
+});
+
+const inboxArchivedResponseHeaders = {
+  "Cache-Control": { schema: { type: "string", enum: ["private, no-store"] } },
+};
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/me/inbox/archived",
+  tags: ["agents"],
+  summary: "List archived issues in a user's inbox",
+  description: "Agent bearer authentication only. The company is taken exclusively from the authenticated actor; no companyId query parameter is accepted. userId defaults to the run's onBehalfOfUserId and the same inbox:manage target policy and typed denials as inbox archive mutations apply. Rows are the target user's issue_inbox_archives entries joined to readable, visible issues whose status is in the requested subset of done,cancelled. archivedAt is the stored archive-row timestamp unchanged by resurfacing; inboxVisible mirrors the Mine inbox visibility predicate. Results are keyset-paginated by issues.id ascending. The endpoint is read-only and does not mutate archive rows, activity, or read markers.",
+  request: {
+    query: z.object({
+      userId: z.string().min(1).optional().describe("Explicit target user. Omit to use the run's responsible user from onBehalfOfUserId. Targeting another user requires the same inbox:manage policy, consent, or grant as archive mutations."),
+      status: z.string().optional().default("done,cancelled").describe("Comma-separated subset of done,cancelled. Any other value or empty token returns 400."),
+      limit: z.coerce.number().int().min(1).max(1000).optional().default(500).describe("Page size from 1 to 1000; defaults to 500."),
+      cursor: z.string().min(1).optional().describe("Opaque cursor from the previous page's nextCursor. Clients must not parse or synthesize it."),
+    }).strict(),
+  },
+  responses: {
+    200: { ...r.ok(inboxArchivedResponseSchema), headers: inboxArchivedResponseHeaders },
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
 });
 
 registry.registerPath({

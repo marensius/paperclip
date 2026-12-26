@@ -313,6 +313,7 @@ import {
   projectReadSqlCondition,
 } from "../services/authorization.js";
 import { stalledReviewDecisionService } from "../services/stalled-review-decisions.js";
+import { resolveInboxArchiveTarget } from "../services/inbox-archive.js";
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
@@ -11946,70 +11947,6 @@ export function issueRoutes(
     res.json({ id: issue.id, removed });
   });
 
-  async function resolveInboxArchiveTarget(
-    req: Request,
-    issue: { id: string; companyId: string },
-  ) {
-    if (req.actor.type === "board") {
-      if (!req.actor.userId)
-        throw forbidden("Board user context required", {
-          code: "inbox_target_user_unresolved",
-        });
-      return {
-        userId: req.actor.userId,
-        targetResolvedFrom: "responsible_user" as const,
-        policyMode: null,
-      };
-    }
-    if (req.actor.type !== "agent")
-      throw unauthorized("Authentication required");
-
-    const explicitUserId =
-      typeof req.body?.userId === "string"
-        ? req.body.userId.trim() || null
-        : null;
-    const responsibleUserId = req.actor.onBehalfOfUserId?.trim() || null;
-    const userId = explicitUserId ?? responsibleUserId;
-    if (!userId) {
-      throw forbidden("Inbox target user could not be resolved", {
-        code: "inbox_target_user_unresolved",
-      });
-    }
-
-    const decision = await access.decide({
-      actor: req.actor,
-      action: "inbox:manage",
-      resource: {
-        type: "issue",
-        companyId: issue.companyId,
-        issueId: issue.id,
-      },
-      scope: { userId },
-    });
-    if (!decision.allowed) {
-      const code =
-        decision.reason === "inbox_management_disabled"
-          ? "inbox_management_disabled"
-          : decision.reason === "inbox_agent_not_allowed" ||
-              decision.reason === "deny_low_trust_boundary"
-            ? "inbox_agent_not_allowed"
-            : decision.reason === "inbox_target_user_unresolved"
-              ? "inbox_target_user_unresolved"
-              : userId !== responsibleUserId
-                ? "inbox_cross_user_grant_required"
-                : "inbox_agent_not_allowed";
-      throw forbidden(decision.explanation, { code, reason: decision.reason });
-    }
-
-    return {
-      userId,
-      targetResolvedFrom: explicitUserId
-        ? ("explicit" as const)
-        : ("responsible_user" as const),
-      policyMode: decision.inboxPolicyMode ?? "open",
-    };
-  }
-
   router.post(
     "/issues/:id/inbox-archive",
     validate(inboxArchiveBodySchema),
@@ -12022,7 +11959,15 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      const target = await resolveInboxArchiveTarget(req, issue);
+      const target = await resolveInboxArchiveTarget(db, req.actor, {
+        companyId: issue.companyId,
+        explicitUserId: req.body?.userId,
+        resource: {
+          type: "issue",
+          companyId: issue.companyId,
+          issueId: issue.id,
+        },
+      });
       const actor = getActorInfo(req);
       const archiveState = await svc.archiveInbox(
         issue.companyId,
@@ -12068,7 +12013,15 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      const target = await resolveInboxArchiveTarget(req, issue);
+      const target = await resolveInboxArchiveTarget(db, req.actor, {
+        companyId: issue.companyId,
+        explicitUserId: req.body?.userId,
+        resource: {
+          type: "issue",
+          companyId: issue.companyId,
+          issueId: issue.id,
+        },
+      });
       const removed = await svc.unarchiveInbox(
         issue.companyId,
         issue.id,
