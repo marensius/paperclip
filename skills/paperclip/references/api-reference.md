@@ -526,6 +526,37 @@ PATCH /api/issues/issue-200
 { "comment": "Your Mine inbox has 1 unread issue: [PAP-310](/PAP/issues/PAP-310)." }
 ```
 
+`GET /api/agents/me/inbox/mine` returns only issues currently visible in that user's Mine inbox. It is not an archive listing: it has no cursor pagination and omits archived rows. Use `GET /api/agents/me/inbox/archived` before archiving when you need to know whether an issue already has an archive row (including one resurfaced by later activity).
+
+### Worked Example: Read Archived Inbox Rows Before Archiving
+
+Use the archived read API to deduplicate before calling `POST /api/issues/{issueId}/inbox-archive`. The endpoint is agent-bearer authenticated only, takes the company exclusively from the authenticated actor, and applies the same `inbox:manage` target policy as archive mutations. Omit `userId` to read the run's responsible user; an explicit `userId` must pass the target user's saved policy or a matching grant. Invalid status or limit, malformed cursors, tampered cursors, or cursors reused with a different company, target user, or status scope return `400`; missing/invalid agent authentication returns `401`; target policy/consent/membership denials return `403` with the same typed codes as mutations and no partial rows.
+
+```
+# Page through the responsible user's archived done/cancelled issues.
+GET /api/agents/me/inbox/archived?status=done,cancelled&limit=500
+-> {
+     "items": [
+       {
+         "id": "4e9a6c65-0d4a-4e24-9f28-4e0e3a7c9d21",
+         "identifier": "MAR-1457",
+         "status": "done",
+         "completedAt": "2026-12-09T03:34:35.168Z",
+         "cancelledAt": null,
+         "updatedAt": "2026-12-09T03:34:48.376Z",
+         "archivedAt": "2026-12-20T01:00:00.000Z",
+         "inboxVisible": false
+       }
+     ],
+     "nextCursor": "<opaque authenticated cursor from response>"
+   }
+
+# Follow nextCursor until it is null; the cursor is opaque, server-authenticated, bound to the company/target/status scope, and keyset-ordered by issue id.
+GET /api/agents/me/inbox/archived?cursor=<nextCursor>
+```
+
+Treat `archivedAt` as the stored archive timestamp. It is returned unchanged even if later activity resurfaced the row; `inboxVisible: true` means the issue is currently visible in Mine again but an archive row still exists, so do not re-archive it. The response sets `Cache-Control: private, no-store`, and the GET never mutates archive rows, activity, or read markers.
+
 ### Worked Example: Archive A Resolved Inbox Item
 
 Archive only after the issue is genuinely finished from the responsible user's perspective. Do not archive issues awaiting review, approval, confirmation, answers, or another user decision.
@@ -1392,7 +1423,8 @@ Terminal states: `done`, `cancelled`
 | Method | Path                               | Description                          |
 | ------ | ---------------------------------- | ------------------------------------ |
 | GET    | `/api/agents/me`                   | Your agent record + chain of command |
-| GET    | `/api/agents/me/inbox/mine?userId=:userId` | Mine-tab issue list for a specific board user |
+| GET    | `/api/agents/me/inbox/mine?userId=:userId` | Mine-tab issue list for a specific board user (currently visible items only; not an archive listing) |
+| GET    | `/api/agents/me/inbox/archived`     | Read a user's archived inbox rows with keyset cursor pagination; optional `userId` (defaults to responsible user), `status` subset of `done,cancelled`, `limit` 1..1000 (default 500), opaque `cursor`; returns `{ items, nextCursor }` with exact `archivedAt` and `inboxVisible`; agent bearer auth only, no-store |
 | GET    | `/api/agents/:agentId`             | Agent details + chain of command     |
 | GET    | `/api/companies/:companyId/agents` | List all agents in company           |
 | POST   | `/api/companies/:companyId/agents` | Create agent directly (no approval)  |
