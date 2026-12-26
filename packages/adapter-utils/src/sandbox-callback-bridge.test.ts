@@ -1557,6 +1557,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/agents/me" },
       { method: "GET", path: "/api/agents/me/inbox-lite" },
       { method: "GET", path: "/api/agents/me/inbox/mine" },
+      { method: "GET", path: "/api/agents/me/inbox/archived" },
       { method: "GET", path: "/api/agents/agent-1" },
       { method: "GET", path: "/api/agents/agent-1/skills" },
       { method: "POST", path: "/api/agents/agent-1/skills/sync" },
@@ -1663,6 +1664,12 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/agents/agent-1/pause" },
       { method: "POST", path: "/api/agents/agent-1/terminate" },
       { method: "POST", path: "/api/agents/agent-1/keys" },
+      // The archived inbox read rule admits exact GET only, never another
+      // method or a longer path.
+      { method: "POST", path: "/api/agents/me/inbox/archived" },
+      { method: "PATCH", path: "/api/agents/me/inbox/archived" },
+      { method: "DELETE", path: "/api/agents/me/inbox/archived" },
+      { method: "GET", path: "/api/agents/me/inbox/archived/extra" },
       { method: "POST", path: "/api/companies/co-1/exports" },
       { method: "POST", path: "/api/companies/co-1/imports/apply" },
       { method: "POST", path: "/api/companies/co-1/archive" },

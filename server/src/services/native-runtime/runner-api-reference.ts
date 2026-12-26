@@ -6,7 +6,11 @@ export const runnerApiReference: Record<string, { section: string; description?:
   },
   "GET /api/agents/me/inbox/mine?userId={}": {
     "section": "Agents",
-    "description": "Mine-tab issue list for a specific board user"
+    "description": "Mine-tab issue list for a specific board user (currently visible items only; not an archive listing)"
+  },
+  "GET /api/agents/me/inbox/archived": {
+    "section": "Agents",
+    "description": "Read a user's archived inbox rows with keyset cursor pagination; optional `userId` (defaults to responsible user), `status` subset of `done,cancelled`, `limit` 1..1000 (default 500), opaque `cursor`; returns `{ items, nextCursor }` with exact `archivedAt` and `inboxVisible`; agent bearer auth only, no-store"
   },
   "GET /api/agents/{}": {
     "section": "Agents",
