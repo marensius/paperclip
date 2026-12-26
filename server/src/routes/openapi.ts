@@ -3758,13 +3758,13 @@ registry.registerPath({
   path: "/api/agents/me/inbox/archived",
   tags: ["agents"],
   summary: "List archived issues in a user's inbox",
-  description: "Agent bearer authentication only. The company is taken exclusively from the authenticated actor; no companyId query parameter is accepted. userId defaults to the run's onBehalfOfUserId and the same inbox:manage target policy and typed denials as inbox archive mutations apply. Rows are the target user's issue_inbox_archives entries joined to readable, visible issues whose status is in the requested subset of done,cancelled. archivedAt is the stored archive-row timestamp unchanged by resurfacing; inboxVisible mirrors the Mine inbox visibility predicate. Results are keyset-paginated by issues.id ascending. The endpoint is read-only and does not mutate archive rows, activity, or read markers.",
+  description: "Agent bearer authentication only. The company is taken exclusively from the authenticated actor; no companyId query parameter is accepted. userId defaults to the run's onBehalfOfUserId and the same inbox:manage target policy and typed denials as inbox archive mutations apply. Rows are the target user's issue_inbox_archives entries joined to readable, visible issues whose status is in the requested subset of done,cancelled. archivedAt is the stored archive-row timestamp unchanged by resurfacing; inboxVisible mirrors the Mine inbox visibility predicate. Results are keyset-paginated by issues.id ascending with a server-authenticated opaque cursor bound to the company, target user, and status scope; tampered or out-of-scope cursors return 400. The endpoint is read-only and does not mutate archive rows, activity, or read markers.",
   request: {
     query: z.object({
       userId: z.string().min(1).optional().describe("Explicit target user. Omit to use the run's responsible user from onBehalfOfUserId. Targeting another user requires the same inbox:manage policy, consent, or grant as archive mutations."),
       status: z.string().optional().default("done,cancelled").describe("Comma-separated subset of done,cancelled. Any other value or empty token returns 400."),
       limit: z.coerce.number().int().min(1).max(1000).optional().default(500).describe("Page size from 1 to 1000; defaults to 500."),
-      cursor: z.string().min(1).optional().describe("Opaque cursor from the previous page's nextCursor. Clients must not parse or synthesize it."),
+      cursor: z.string().min(1).optional().describe("Authenticated opaque cursor from the previous page's nextCursor, bound to the company, target user, and status query. Clients must not parse or synthesize it; tampered or out-of-scope cursors return 400."),
     }).strict(),
   },
   responses: {

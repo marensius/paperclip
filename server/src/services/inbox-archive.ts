@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { and, asc, eq, gt, inArray, type SQL } from "drizzle-orm";
 import type { Request } from "express";
 import type { Db } from "@paperclipai/db";
@@ -7,6 +8,7 @@ import {
   isUuidLike,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, unauthorized } from "../errors.js";
+import { resolvePaperclipInstanceId } from "../home-paths.js";
 import { accessService } from "./access.js";
 import {
   issueReadSqlCondition,
@@ -16,6 +18,7 @@ import { visibleIssueCondition } from "./issue-visibility.js";
 import { inboxVisibleForUserCondition } from "./issues.js";
 
 const INBOX_ARCHIVED_CURSOR_VERSION = 1;
+const INBOX_ARCHIVED_CURSOR_DOMAIN = "inbox-archived-cursor";
 
 export type InboxArchiveTargetResolution = {
   userId: string;
@@ -92,21 +95,91 @@ export async function resolveInboxArchiveTarget(
   };
 }
 
-export function encodeInboxArchivedCursor(issueId: string): string {
-  return Buffer.from(
+export type InboxArchivedCursorScope = {
+  companyId: string;
+  userId: string;
+  statuses: readonly AgentInboxArchivedStatus[];
+};
+
+function inboxArchivedCursorSigningKey(companyId: string): Buffer {
+  const masterSecret =
+    process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
+    process.env.BETTER_AUTH_SECRET?.trim();
+  if (!masterSecret) {
+    throw new Error(
+      "Agent JWT or Better Auth secret is required to sign archived inbox cursors",
+    );
+  }
+  return createHmac("sha256", masterSecret)
+    .update(
+      `${INBOX_ARCHIVED_CURSOR_DOMAIN}:v${INBOX_ARCHIVED_CURSOR_VERSION}:${resolvePaperclipInstanceId()}:${companyId}`,
+    )
+    .digest();
+}
+
+function inboxArchivedCursorScopeBinding(scope: InboxArchivedCursorScope): string {
+  return JSON.stringify({
+    v: INBOX_ARCHIVED_CURSOR_VERSION,
+    companyId: scope.companyId,
+    userId: scope.userId,
+    statuses: [...scope.statuses].sort(),
+  });
+}
+
+function signInboxArchivedCursor(
+  payloadSegment: string,
+  scope: InboxArchivedCursorScope,
+): string {
+  return createHmac(
+    "sha256",
+    inboxArchivedCursorSigningKey(scope.companyId),
+  )
+    .update(`${payloadSegment}.${inboxArchivedCursorScopeBinding(scope)}`)
+    .digest("base64url");
+}
+
+function safeCompareStrings(left: string, right: string): boolean {
+  const leftBytes = Buffer.from(left, "utf8");
+  const rightBytes = Buffer.from(right, "utf8");
+  if (leftBytes.length !== rightBytes.length) return false;
+  return timingSafeEqual(leftBytes, rightBytes);
+}
+
+export function encodeInboxArchivedCursor(
+  issueId: string,
+  scope: InboxArchivedCursorScope,
+): string {
+  const payloadSegment = Buffer.from(
     JSON.stringify({
       v: INBOX_ARCHIVED_CURSOR_VERSION,
       afterId: issueId,
     }),
     "utf8",
   ).toString("base64url");
+  const signature = signInboxArchivedCursor(payloadSegment, scope);
+  return `${payloadSegment}.${signature}`;
 }
 
-export function decodeInboxArchivedCursor(cursor: string): string {
+export function decodeInboxArchivedCursor(
+  cursor: string,
+  scope: InboxArchivedCursorScope,
+): string {
   try {
-    if (!/^[A-Za-z0-9_-]+$/.test(cursor)) throw new Error("Invalid cursor encoding");
+    const segments = cursor.split(".");
+    if (segments.length !== 2) throw new Error("Invalid cursor encoding");
+    const [payloadSegment, signature] = segments as [string, string];
+    if (
+      !/^[A-Za-z0-9_-]+$/.test(payloadSegment) ||
+      !/^[A-Za-z0-9_-]+$/.test(signature)
+    ) {
+      throw new Error("Invalid cursor encoding");
+    }
+    const expectedSignature = signInboxArchivedCursor(payloadSegment, scope);
+    if (!safeCompareStrings(signature, expectedSignature)) {
+      throw new Error("Invalid cursor signature");
+    }
     const parsed = JSON.parse(
-      Buffer.from(cursor, "base64url").toString("utf8"),
+      Buffer.from(payloadSegment, "base64url").toString("utf8"),
     ) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("Invalid cursor payload");
@@ -147,8 +220,13 @@ export async function listArchivedInboxIssues(
     cursor?: string;
   },
 ): Promise<{ items: ArchivedInboxIssueRow[]; nextCursor: string | null }> {
+  const scope: InboxArchivedCursorScope = {
+    companyId: input.companyId,
+    userId: input.userId,
+    statuses: input.statuses,
+  };
   const afterId = input.cursor
-    ? decodeInboxArchivedCursor(input.cursor)
+    ? decodeInboxArchivedCursor(input.cursor, scope)
     : null;
   const readCondition = await issueReadSqlCondition(db, input.actor);
   const conditions: SQL[] = [
@@ -198,7 +276,7 @@ export async function listArchivedInboxIssues(
     items,
     nextCursor:
       hasMore && lastItem
-        ? encodeInboxArchivedCursor(lastItem.id)
+        ? encodeInboxArchivedCursor(lastItem.id, scope)
         : null,
   };
 }

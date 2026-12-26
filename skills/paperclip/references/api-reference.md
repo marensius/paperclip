@@ -530,7 +530,7 @@ PATCH /api/issues/issue-200
 
 ### Worked Example: Read Archived Inbox Rows Before Archiving
 
-Use the archived read API to deduplicate before calling `POST /api/issues/{issueId}/inbox-archive`. The endpoint is agent-bearer authenticated only, takes the company exclusively from the authenticated actor, and applies the same `inbox:manage` target policy as archive mutations. Omit `userId` to read the run's responsible user; an explicit `userId` must pass the target user's saved policy or a matching grant. Invalid status, limit, or cursor returns `400`; missing/invalid agent authentication returns `401`; target policy/consent/membership denials return `403` with the same typed codes as mutations and no partial rows.
+Use the archived read API to deduplicate before calling `POST /api/issues/{issueId}/inbox-archive`. The endpoint is agent-bearer authenticated only, takes the company exclusively from the authenticated actor, and applies the same `inbox:manage` target policy as archive mutations. Omit `userId` to read the run's responsible user; an explicit `userId` must pass the target user's saved policy or a matching grant. Invalid status or limit, malformed cursors, tampered cursors, or cursors reused with a different company, target user, or status scope return `400`; missing/invalid agent authentication returns `401`; target policy/consent/membership denials return `403` with the same typed codes as mutations and no partial rows.
 
 ```
 # Page through the responsible user's archived done/cancelled issues.
@@ -548,11 +548,11 @@ GET /api/agents/me/inbox/archived?status=done,cancelled&limit=500
          "inboxVisible": false
        }
      ],
-     "nextCursor": "eyJ2IjoxLCJhZnRlcklkIjoiLi4uIn0"
+     "nextCursor": "<opaque authenticated cursor from response>"
    }
 
-# Follow nextCursor until it is null; the cursor is opaque and keyset-ordered by issue id.
-GET /api/agents/me/inbox/archived?cursor=eyJ2IjoxLCJhZnRlcklkIjoiLi4uIn0
+# Follow nextCursor until it is null; the cursor is opaque, server-authenticated, bound to the company/target/status scope, and keyset-ordered by issue id.
+GET /api/agents/me/inbox/archived?cursor=<nextCursor>
 ```
 
 Treat `archivedAt` as the stored archive timestamp. It is returned unchanged even if later activity resurfaced the row; `inboxVisible: true` means the issue is currently visible in Mine again but an archive row still exists, so do not re-archive it. The response sets `Cache-Control: private, no-store`, and the GET never mutates archive rows, activity, or read markers.

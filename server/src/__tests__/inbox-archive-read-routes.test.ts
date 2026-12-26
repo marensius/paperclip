@@ -33,8 +33,12 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 describeEmbeddedPostgres("inbox archive read route", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  const previousAgentJwtSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
 
   beforeAll(async () => {
+    if (!process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim()) {
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
+    }
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-inbox-archive-read-");
     db = createDb(tempDb.connectionString);
   }, 20_000);
@@ -56,6 +60,11 @@ describeEmbeddedPostgres("inbox archive read route", () => {
 
   afterAll(async () => {
     await tempDb?.cleanup();
+    if (previousAgentJwtSecret === undefined) {
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    } else {
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = previousAgentJwtSecret;
+    }
   });
 
   function appFor(actor: Express.Request["actor"]) {
@@ -620,6 +629,81 @@ describeEmbeddedPostgres("inbox archive read route", () => {
     expect(seen).toEqual(expectedIds);
     expect(new Set(seen).size).toBe(ids.length);
     expect(cursor).toBeNull();
+  });
+
+  it("rejects tampered cursors and cursor reuse across company, target user, or status scope", async () => {
+    const seeded = await seed();
+    const archivedAt = new Date("2025-07-15T00:00:00.000Z");
+    for (let i = 0; i < 4; i += 1) {
+      const id = await seedIssue({
+        companyId: seeded.companyId,
+        status: i % 2 === 0 ? "done" : "cancelled",
+        identifier: `IR-65${i}`,
+      });
+      await archive(seeded, id, archivedAt);
+    }
+    const app = appFor(agentActor(seeded));
+    const first = await request(app)
+      .get("/api/agents/me/inbox/archived")
+      .query({ limit: "2" })
+      .expect(200);
+    const cursor = first.body.nextCursor as string;
+    expect(typeof cursor).toBe("string");
+    const [payloadSegment, signature] = cursor.split(".") as [string, string];
+    const payload = JSON.parse(
+      Buffer.from(payloadSegment, "base64url").toString("utf8"),
+    ) as { v: number; afterId: string };
+    const tamperedPayload = Buffer.from(
+      JSON.stringify({ ...payload, afterId: randomUUID() }),
+      "utf8",
+    ).toString("base64url");
+    const tamperedSignature = `${signature.slice(0, -1)}${signature.endsWith("A") ? "B" : "A"}`;
+
+    for (const badCursor of [
+      `${tamperedPayload}.${signature}`,
+      `${payloadSegment}.${tamperedSignature}`,
+      `${payloadSegment}.${signature}.extra`,
+    ]) {
+      await request(app)
+        .get("/api/agents/me/inbox/archived")
+        .query({ limit: "2", cursor: badCursor })
+        .expect(400)
+        .expect(({ body }) => expect(body.message ?? body.error).toBeTruthy());
+    }
+
+    await request(app)
+      .get("/api/agents/me/inbox/archived")
+      .query({ limit: "2", cursor, status: "done" })
+      .expect(400);
+
+    await db.insert(userInboxAgentPolicies).values({
+      companyId: seeded.companyId,
+      userId: seeded.targetUserId,
+      mode: "open",
+      allowedAgentIds: [],
+    });
+    const targetArchivedId = await seedIssue({
+      companyId: seeded.companyId,
+      status: "done",
+      identifier: "IR-6599",
+    });
+    await archive(seeded, targetArchivedId, archivedAt, seeded.targetUserId);
+    await request(app)
+      .get("/api/agents/me/inbox/archived")
+      .query({ limit: "2", cursor, userId: seeded.targetUserId })
+      .expect(400);
+
+    const otherSeeded = await seed();
+    const otherArchivedId = await seedIssue({
+      companyId: otherSeeded.companyId,
+      status: "done",
+      identifier: "IR-6598",
+    });
+    await archive(otherSeeded, otherArchivedId, archivedAt);
+    await request(appFor(agentActor(otherSeeded)))
+      .get("/api/agents/me/inbox/archived")
+      .query({ limit: "2", cursor })
+      .expect(400);
   });
 
   it("authenticates agent-only requests and has no read side effects", async () => {
